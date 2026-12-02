@@ -4,6 +4,7 @@
 #include "bin/projectfolder.h"
 #include "bin/projectitemmodel.h"
 #include "core.h"
+#include "doc/docundostack.hpp"
 #include "doc/kdenlivedoc.h"
 #include "mcphelpers.h"
 #include "project/dialogs/noteswidget.h"
@@ -13,12 +14,15 @@
 #include <QApplication>
 #include <QCryptographicHash>
 #include <QFont>
+#include <QPointer>
+#include <QRegularExpression>
 #include <QSet>
 #include <QTextBlock>
 #include <QTextCursor>
 #include <QTextDocument>
 #include <QTextFragment>
 #include <QThread>
+#include <QUndoCommand>
 #include <QUuid>
 #include <algorithm>
 namespace {
@@ -66,6 +70,89 @@ QString hash(const QJsonObject &value)
 {
     return hash(QJsonDocument(value).toJson(QJsonDocument::Compact));
 }
+constexpr int MetadataChangeLimit = 64;
+constexpr int MetadataKeyLimit = 256;
+constexpr int MetadataValueLimit = 4096;
+constexpr int MetadataBatchBytes = 64 * 1024;
+
+bool writableMetadataKey(const QString &key)
+{
+    // Project Settings uses this prefix and suffix. Export also consumes these
+    // keys as XML attribute names, so do not create keys containing whitespace
+    // or delimiters. Previously loaded legacy keys stay in the native map.
+    static const QRegularExpression pattern(QStringLiteral("\\Ameta\\.attr\\.[\\p{L}\\p{N}_][\\p{L}\\p{M}\\p{N}_.-]*\\.markup\\z"));
+    return pattern.match(key).hasMatch();
+}
+bool metadataValue(const QJsonValue &json, QString &value)
+{
+    if (!text(json, value, MetadataValueLimit) || value.trimmed().isEmpty()) return false;
+    return std::none_of(value.cbegin(), value.cend(), [](QChar character) {
+        const auto unit = character.unicode();
+        // Carriage returns normalize during native XML loading. A typed set
+        // promises to preserve the supplied value through that load.
+        return (unit < 0x20 && unit != '\t' && unit != '\n') || unit == 0xfffe || unit == 0xffff;
+    });
+}
+QJsonObject metadataReadback(const QMap<QString, QString> &metadata)
+{
+    QJsonObject values;
+    QJsonArray keys;
+    for (auto field = metadata.cbegin(); field != metadata.cend(); ++field) {
+        values.insert(field.key(), field.value());
+        keys.append(field.key());
+    }
+    return {{k("metadata"), values}, {k("keys"), keys}};
+}
+class EditMetadataCommand final : public QUndoCommand
+{
+public:
+    EditMetadataCommand(KdenliveDoc *document, const QMap<QString, QString> &before, const QMap<QString, QString> &after, const QStringList &keys)
+        : QUndoCommand(k("MCP edit project metadata"))
+        , m_document(document)
+        , m_before(before)
+        , m_after(after)
+        , m_keys(keys)
+    {
+    }
+
+    void redo() override { apply(m_before, m_after); }
+    void undo() override { apply(m_after, m_before); }
+
+private:
+    void apply(const QMap<QString, QString> &expected, const QMap<QString, QString> &replacement)
+    {
+        if (!m_document || m_document->closing || !pCore || pCore->currentDoc() != m_document.data()) {
+            setObsolete(true);
+            return;
+        }
+        auto current = m_document->metadata();
+        if (current != expected) {
+            // Project Settings can edit metadata outside the undo stack. Keep
+            // those edits dirty and preserve them even when undo reaches what
+            // was previously a clean index.
+            m_document->commandStack()->resetClean();
+            for (const auto &key : m_keys) {
+                if (current.contains(key) != expected.contains(key) || current.value(key) != expected.value(key)) {
+                    setObsolete(true);
+                    return;
+                }
+            }
+        }
+        for (const auto &key : m_keys) {
+            if (replacement.contains(key))
+                current.insert(key, replacement.value(key));
+            else
+                current.remove(key);
+        }
+        m_document->setMetadata(current);
+    }
+
+    QPointer<KdenliveDoc> m_document;
+    QMap<QString, QString> m_before;
+    QMap<QString, QString> m_after;
+    QStringList m_keys;
+};
+
 NotesWidget *notesWidget()
 {
     const auto manager = pCore->projectManager();
@@ -147,7 +234,23 @@ namespace McpProjectExtras {
 QJsonArray toolCatalog()
 {
     const auto expected = str("Fresh whole-project expectedState.");
-    return {Mcp::tool(k("get_project_notes"), k("Read native project notes, links and the separate notes history."), {}, {}, true),
+    const QJsonObject metadataChange{{k("type"), k("object")},
+                                     {k("properties"),
+                                      QJsonObject{{k("key"), str("Exact native key, for example meta.attr.title.markup.")},
+                                                  {k("operation"), QJsonObject{{k("type"), k("string")}, {k("enum"), QJsonArray{k("set"), k("remove")}}}},
+                                                  {k("value"), str("Nonblank plain text for set. Omit for remove.")}}},
+                                     {k("required"), QJsonArray{k("key"), k("operation")}},
+                                     {k("additionalProperties"), false}};
+    const QJsonObject metadataChanges{{k("type"), k("array")},
+                                      {k("description"), k("Unique exact-key operations. All changes validate before any native edit.")},
+                                      {k("minItems"), 1},
+                                      {k("maxItems"), MetadataChangeLimit},
+                                      {k("items"), metadataChange}};
+    return {Mcp::tool(k("get_project_metadata"), k("Read the live native project metadata map and its keys in native order."), {}, {}, true),
+            Mcp::tool(k("edit_project_metadata"),
+                      k("Set or remove explicit native project metadata fields in one document undo command. Use native Save to persist the edit."),
+                      {{k("expectedState"), expected}, {k("changes"), metadataChanges}}, {k("expectedState"), k("changes")}),
+            Mcp::tool(k("get_project_notes"), k("Read native project notes, links and the separate notes history."), {}, {}, true),
             Mcp::tool(k("edit_project_notes"),
                       k("Edit the actual NotesWidget through native text history, separate from timeline undo. UTF16 ranges cannot split surrogate pairs."),
                       {{k("expectedState"), expected},
@@ -187,11 +290,64 @@ QJsonObject callTool(QObject *owner, const QString &name, const QJsonObject &arg
     };
     if (!owner || !qApp || owner->thread() != qApp->thread() || QThread::currentThread() != qApp->thread())
         return reject("GUI_THREAD_REQUIRED", k("Use the owning native GUI thread."));
-    if (!pCore || !pCore->currentDoc() || pCore->currentDoc()->loading || !pCore->projectItemModel() || !pCore->projectItemModel()->getRootFolder())
+    QPointer<KdenliveDoc> document = pCore ? pCore->currentDoc() : nullptr;
+    if (!document || document->loading || document->closing || !pCore->projectItemModel() || !pCore->projectItemModel()->getRootFolder())
         return reject("NOT_READY", k("No native document/bin is available."));
-    const bool mutation = name == k("edit_project_notes") || name == k("clean_project");
+    const bool mutation = name == k("edit_project_metadata") || name == k("edit_project_notes") || name == k("clean_project");
     if (mutation && (args.value(k("expectedState")).toString().isEmpty() || args.value(k("expectedState")) != state.value(k("expectedState"))))
         return reject("STALE_STATE", k("Read current native state before editing."));
+    if (name == k("get_project_metadata")) {
+        if (!args.isEmpty()) return reject("INVALID_ARGUMENT", k("Project metadata inspection takes no arguments."));
+        return finish(metadataReadback(document->metadata()));
+    }
+    if (name == k("edit_project_metadata")) {
+        const auto rows = args.value(k("changes"));
+        if (args.size() != 2 || !rows.isArray() || rows.toArray().isEmpty() || rows.toArray().size() > MetadataChangeLimit)
+            return reject("INVALID_ARGUMENT", k("Supply expectedState and 1-64 explicit metadata changes."));
+        const auto before = document->metadata();
+        auto after = before;
+        QSet<QString> requestedKeys;
+        QStringList changedKeys;
+        qsizetype bytes = 0;
+        for (const auto &row : rows.toArray()) {
+            const auto item = row.toObject();
+            const auto operation = item.value(k("operation")).toString();
+            QString key, value;
+            if (!text(item.value(k("key")), key, MetadataKeyLimit) || requestedKeys.contains(key))
+                return reject("INVALID_ARGUMENT", k("Use a unique bounded native key for each metadata change."));
+            requestedKeys.insert(key);
+            if (operation == k("set")) {
+                if (item.size() != 3 || !writableMetadataKey(key) || !metadataValue(item.value(k("value")), value))
+                    return reject("INVALID_ARGUMENT", k("Set requires a native meta.attr.<field>.markup key and nonblank XML-safe metadata text."));
+                if (!before.contains(key) || before.value(key) != value) {
+                    after.insert(key, value);
+                    changedKeys.append(key);
+                }
+            } else if (operation == k("remove")) {
+                if (item.size() != 2 || (!writableMetadataKey(key) && !before.contains(key)))
+                    return reject("INVALID_ARGUMENT", k("Remove requires an exact native metadata key without a value."));
+                if (after.remove(key)) changedKeys.append(key);
+            } else {
+                return reject("INVALID_ARGUMENT", k("Metadata operations are set or remove."));
+            }
+            bytes += key.toUtf8().size() + value.toUtf8().size();
+            if (bytes > MetadataBatchBytes) return reject("LIMIT", k("Metadata changes exceed 64 KiB of UTF-8 text."));
+        }
+        changedKeys.sort();
+        if (!changedKeys.isEmpty()) {
+            auto stack = document->commandStack();
+            if (!stack) return reject("NOT_READY", k("No native document undo stack is available."));
+            if (document->isModified() && stack->isClean()) stack->resetClean();
+            stack->push(new EditMetadataCommand(document.data(), before, after, changedKeys));
+            if (!document || document->metadata() != after)
+                return reject("EDIT_FAILED", k("Native metadata did not match the requested changes. Inspect state before retrying."));
+        }
+        auto result = metadataReadback(document->metadata());
+        result.insert(k("changedKeys"), QJsonArray::fromStringList(changedKeys));
+        result.insert(k("changed"), !changedKeys.isEmpty());
+        result.insert(k("undoable"), !changedKeys.isEmpty());
+        return finish(result);
+    }
     if (name == k("get_project_notes")) {
         if (!args.isEmpty()) return reject("INVALID_ARGUMENT", k("Project notes inspection takes no arguments."));
         return finish(notesReadback(notesWidget(), state.value(k("documentNotes")).toString()));

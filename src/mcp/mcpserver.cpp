@@ -49,6 +49,7 @@
 #include <QMimeType>
 #include <QRegularExpression>
 #include <QScopedValueRollback>
+#include <QSet>
 #include <QThread>
 #include <QUuid>
 #include <algorithm>
@@ -384,9 +385,43 @@ QJsonArray KdenliveMcpServer::toolCatalog()
         result.append(entry);
     return result;
 }
-KdenliveMcpServer::KdenliveMcpServer(QObject *parent)
+QString KdenliveMcpServer::accessModeName() const
+{
+    const auto mode = McpAccess::modeName(m_accessMode);
+    return QString::fromLatin1(mode.data(), qsizetype(mode.size()));
+}
+bool KdenliveMcpServer::isInteractiveTool(const QString &name)
+{
+    static const auto interactive = [] {
+        QSet<QString> names;
+        for (const auto &catalog : {uiToolCatalog(), McpQuick::toolCatalog()})
+            for (const auto &tool : catalog)
+                names.insert(tool.toObject().value(QStringLiteral("name")).toString());
+        names.remove(QStringLiteral("get_capabilities"));
+        return names;
+    }();
+    return interactive.contains(name);
+}
+McpAccess::Decision KdenliveMcpServer::toolAccess(const QString &name) const
+{
+    if (m_accessMode == McpAccess::Mode::Interactive) return McpAccess::Decision::Allowed;
+    const auto bytes = name.toLatin1();
+    return McpAccess::decide(m_accessMode, {bytes.constData(), std::size_t(bytes.size())}, isInteractiveTool(name));
+}
+QJsonArray KdenliveMcpServer::availableToolCatalog() const
+{
+    const auto fullCatalog = toolCatalog();
+    if (m_accessMode == McpAccess::Mode::Interactive) return fullCatalog;
+    QJsonArray result;
+    for (const auto &entry : fullCatalog)
+        if (toolAccess(entry.toObject().value(QStringLiteral("name")).toString()) == McpAccess::Decision::Allowed) result.append(entry);
+    return result;
+}
+KdenliveMcpServer::KdenliveMcpServer(QObject *parent, McpAccess::Mode accessMode, McpFileGrants fileGrants)
     : QObject(parent)
     , m_server(this)
+    , m_accessMode(accessMode)
+    , m_fileGrants(std::move(fileGrants))
     , m_sessionId(QUuid::createUuid().toString(QUuid::WithoutBraces))
 {
     m_server.setSocketOptions(QLocalServer::UserAccessOption);
@@ -409,6 +444,11 @@ bool KdenliveMcpServer::start(const QString &socketName, QString *error)
     if (!qApp || QThread::currentThread() != qApp->thread()) reason = QStringLiteral("Start must run on the GUI thread.");
     if (!QRegularExpression(QStringLiteral("^[A-Za-z0-9][A-Za-z0-9_.-]{7,99}$")).match(socketName).hasMatch())
         reason = QStringLiteral("Use an explicit unique socket name, 8-100 letters, digits, dots, underscores or hyphens.");
+    if (reason.isEmpty()) {
+        const auto name = socketName.toLatin1();
+        const auto managedMode = McpAccess::managedEndpointMode({name.constData(), std::size_t(name.size())});
+        if (managedMode && *managedMode != m_accessMode) reason = QStringLiteral("Managed MCP endpoint name does not match the selected access mode.");
+    }
     if (reason.isEmpty() && !m_server.listen(socketName)) reason = m_server.errorString();
     if (reason.isEmpty()) qInfo().noquote() << "Kdenlive MCP endpoint:" << m_server.fullServerName();
     if (error) *error = reason;
@@ -513,7 +553,17 @@ QJsonObject KdenliveMcpServer::handleRequest(const QJsonObject &request)
     QJsonObject result;
     QString wireToolName;
     bool wireMutation = false;
-    if (name == QLatin1String("initialize")) {
+    if (name == QLatin1String("kdenlive/endpointInfo")) {
+        // An authenticated co-installed launcher checks this endpoint before
+        // relaying initialize. This probe exposes no project state.
+        if (!params.isEmpty()) return rpcError(id, -32602, QStringLiteral("Endpoint identity takes no parameters."));
+        result = {{QStringLiteral("application"), QStringLiteral("Kdenlive")},
+                  {QStringLiteral("accessMode"), accessModeName()},
+                  {QStringLiteral("socketName"), m_server.serverName()},
+                  {QStringLiteral("fileGrantRequired"), m_accessMode == McpAccess::Mode::Edit},
+                  {QStringLiteral("fileRoots"), QJsonArray::fromStringList(m_fileGrants.roots())},
+                  {QStringLiteral("endpointProtocol"), 1}};
+    } else if (name == QLatin1String("initialize")) {
         if (m_initialized) return rpcError(id, -32600, QStringLiteral("Already initialized."));
         const QString version = params.value(QStringLiteral("protocolVersion")).toString();
         const QString selected = version == QLatin1String("2025-11-25") ? version : QStringLiteral("2025-06-18");
@@ -523,15 +573,15 @@ QJsonObject KdenliveMcpServer::handleRequest(const QJsonObject &request)
                   {QStringLiteral("serverInfo"),
                    QJsonObject{{QStringLiteral("name"), QStringLiteral("kdenlive-native-mcp")}, {QStringLiteral("version"), QStringLiteral("0.4.0")}}},
                   {QStringLiteral("instructions"),
-                   QStringLiteral("Native editor MCP. Read get_state before direct edits and pass its exact expectedState. "
-                                  "Discover native tools, assets and actions. UI operations use get_ui/expectedUi and return pending jobs; "
-                                  "accepted or returned handlers do not prove feature completion. Inspect jobs, readback and outputs.")}};
+                   QStringLiteral("Native editor MCP. Access mode: %1. Discover the tools available to this server with tools/list. "
+                                  "Read get_state before direct edits and pass its exact expectedState. Inspect job results and native readback.")
+                       .arg(accessModeName())}};
     } else if (name == QLatin1String("ping")) {
         result = {};
     } else {
         if (!m_initialized) return rpcError(id, -32002, QStringLiteral("Initialize the MCP session first."));
         if (name == QLatin1String("tools/list")) {
-            result = {{QStringLiteral("tools"), toolCatalog()}};
+            result = {{QStringLiteral("tools"), availableToolCatalog()}};
         } else if (name == QLatin1String("tools/call")) {
             if (!params.value(QStringLiteral("name")).isString() ||
                 (params.contains(QStringLiteral("arguments")) && !params.value(QStringLiteral("arguments")).isObject()))
@@ -638,7 +688,7 @@ QJsonObject KdenliveMcpServer::snapshot()
     };
     return McpState::snapshot(this, state, timeline, bin, document, imported, clipStateReader);
 }
-QJsonObject KdenliveMcpServer::callTool(const QString &name, const QJsonObject &arguments)
+QJsonObject KdenliveMcpServer::callTool(const QString &name, QJsonObject arguments)
 {
     QJsonObject schema;
     bool wireMutation = true;
@@ -651,6 +701,15 @@ QJsonObject KdenliveMcpServer::callTool(const QString &name, const QJsonObject &
         }
     }
     if (schema.isEmpty()) return failure(QStringLiteral("UNKNOWN_TOOL"), QStringLiteral("Unknown tool."));
+    switch (toolAccess(name)) {
+    case McpAccess::Decision::ReadOnly:
+        return failure(QStringLiteral("READ_ONLY"), QStringLiteral("This MCP endpoint is limited to inspection. Start an edit endpoint to make changes."));
+    case McpAccess::Decision::InteractiveDisabled:
+        return failure(QStringLiteral("INTERACTIVE_DISABLED"),
+                       QStringLiteral("This MCP endpoint permits typed edits and UI inspection. Start an interactive endpoint to control the editor UI."));
+    case McpAccess::Decision::Allowed:
+        break;
+    }
     QString argumentError;
     if (!validateArgument(arguments, schema, name, argumentError)) return failure(QStringLiteral("INVALID_ARGUMENT"), argumentError);
     const auto properties = schema.value(QStringLiteral("properties")).toObject();
@@ -658,6 +717,13 @@ QJsonObject KdenliveMcpServer::callTool(const QString &name, const QJsonObject &
         if (!properties.contains(it.key())) return failure(QStringLiteral("INVALID_ARGUMENT"), QStringLiteral("Unexpected argument: ") + it.key());
     for (const auto &entry : schema.value(QStringLiteral("required")).toArray())
         if (!arguments.contains(entry.toString())) return failure(QStringLiteral("INVALID_ARGUMENT"), QStringLiteral("Missing argument: ") + entry.toString());
+    if (m_accessMode == McpAccess::Mode::Edit) {
+        const bool needsProjectPath = name == QLatin1String("save_document") || name == QLatin1String("set_project_profile");
+        const auto document = needsProjectPath && pCore && pCore->projectManager() ? pCore->currentDoc() : nullptr;
+        const QString projectPath = document ? document->url().toLocalFile() : QString();
+        if (!m_fileGrants.resolveToolPaths(name, arguments, projectPath))
+            return failure(QStringLiteral("FILE_GRANT_DENIED"), QStringLiteral("Use a local path inside an approved MCP file directory."));
+    }
     const auto receiptControl = McpWire::callTool(this, name, arguments);
     if (!receiptControl.isEmpty()) return receiptControl;
     const auto receiptPreflight = McpWire::mutationPreflight(this, name, wireMutation);
@@ -673,9 +739,12 @@ QJsonObject KdenliveMcpServer::callTool(const QString &name, const QJsonObject &
              {QStringLiteral("endpoint"), m_server.fullServerName()},
              {QStringLiteral("sessionId"), m_sessionId},
              {QStringLiteral("processId"), QString::number(QCoreApplication::applicationPid())},
+             {QStringLiteral("accessMode"), accessModeName()},
+             {QStringLiteral("fileGrantRequired"), m_accessMode == McpAccess::Mode::Edit},
+             {QStringLiteral("fileRoots"), QJsonArray::fromStringList(m_fileGrants.roots())},
              {QStringLiteral("scope"),
-              QStringLiteral("Native project/timeline/effect/media/monitor/render operations and an explicit interactive Qt control bridge. "
-                             "Existing project state is editable by supported native operations. Inspect get_capabilities for verified coverage limits.")}});
+              QStringLiteral("The configured access mode controls tool discovery and dispatch. Inspect get_capabilities for available operations and coverage "
+                             "limits.")}});
     auto state = snapshot();
     if (name == QLatin1String("get_state")) return toolResult({{QStringLiteral("ok"), true}, {QStringLiteral("state"), state}});
     for (const auto &entry : McpQuick::toolCatalog()) {
@@ -697,11 +766,7 @@ QJsonObject KdenliveMcpServer::callTool(const QString &name, const QJsonObject &
     const auto uiResult = callUiTool(name, arguments, state);
     if (!uiResult.isEmpty()) return uiResult;
     if (name == QLatin1String("cancel_render")) return callLifecycleTool(name, arguments, state);
-    bool readOnly = false;
-    for (const auto &entry : toolCatalog())
-        if (entry.toObject().value(QStringLiteral("name")).toString() == name)
-            readOnly = entry.toObject().value(QStringLiteral("annotations")).toObject().value(QStringLiteral("readOnlyHint")).toBool();
-    if (readOnly) {
+    if (!wireMutation) {
         const auto statePage = McpState::callTool(this, name, arguments, state, [this] { return snapshot(); });
         if (!statePage.isEmpty()) return statePage;
         auto result = McpProjectExtras::callTool(this, name, arguments, state, [this] { return snapshot(); });

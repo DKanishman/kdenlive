@@ -7,6 +7,7 @@
 #include "assets/assetlist/model/assetfilter.hpp"
 #include "assets/assetlist/model/assettreemodel.hpp"
 #include "assets/assetlist/view/asseticonprovider.hpp"
+#include "kdenliveappidentity.h"
 #include "kdenlivesettings.h"
 #include "mltconnection.h"
 
@@ -258,7 +259,7 @@ AssetListWidget::AssetListWidget(bool isEffect, QAction *includeList, QAction *t
     });
 
     if (m_isEffect) {
-        KNSWidgets::Action *downloadAction = new KNSWidgets::Action(i18n("Download New Effects..."), QStringLiteral(":data/kdenlive_effects.knsrc"), this);
+        KNSWidgets::Action *downloadAction = new KNSWidgets::Action(i18n("Download New Effects..."), KdenliveAppIdentity::knewStuffConfig(u"effects"), this);
         m_toolbar->addAction(downloadAction);
         connect(downloadAction, &KNSWidgets::Action::dialogFinished, this, [&](const QList<KNSCore::Entry> &changedEntries) {
             if (changedEntries.count() > 0) {
@@ -278,7 +279,7 @@ AssetListWidget::AssetListWidget(bool isEffect, QAction *includeList, QAction *t
             }
         });
     } else {
-        KNSWidgets::Action *downloadAction = new KNSWidgets::Action(i18n("Download New Wipes..."), QStringLiteral(":data/kdenlive_wipes.knsrc"), this);
+        KNSWidgets::Action *downloadAction = new KNSWidgets::Action(i18n("Download New Wipes..."), KdenliveAppIdentity::knewStuffConfig(u"wipes"), this);
         m_toolbar->addAction(downloadAction);
         connect(downloadAction, &KNSWidgets::Action::dialogFinished, this, [&](const QList<KNSCore::Entry> &changedEntries) {
             if (changedEntries.count() > 0) {

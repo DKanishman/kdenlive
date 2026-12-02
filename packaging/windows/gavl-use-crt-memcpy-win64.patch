@@ -1,0 +1,20 @@
+The GAVL 1.4.0 x86 copy routines assume that C long can hold a pointer.
+Win64 uses LLP64. Select its CRT memcpy from the first call, so initialization
+cannot select an incompatible routine for an unaligned frame row or tail.
+
+--- a/gavl/memcpy.c
++++ b/gavl/memcpy.c
+@@ -75,7 +75,13 @@
+ #include <stdlib.h>
+ #include <string.h>
+ 
++#ifdef _WIN64
++/* The handwritten x86 copies assume long is pointer-sized. Win64 is LLP64.
++   The CRT selects an implementation that handles the full pointer width. */
++void *(*gavl_memcpy)(void *to, const void *from, size_t len) = memcpy;
++#else
+ void *(*gavl_memcpy)(void *to, const void *from, size_t len) = NULL;
++#endif
+ 
+ /* Original comments from mplayer (file: aclib.c)
+  This part of code was taken by me from Linux-2.4.3 and slightly modified

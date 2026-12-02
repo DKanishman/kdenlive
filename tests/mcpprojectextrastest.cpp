@@ -100,6 +100,13 @@ public:
         return args;
     }
 
+    QJsonObject editMetadata(const QJsonArray &changes)
+    {
+        auto args = expected();
+        args.insert(key("changes"), changes);
+        return args;
+    }
+
     QString imageSource(const QString &path, const QString &parent)
     {
         auto bin = pCore->projectItemModel();
@@ -146,7 +153,115 @@ QByteArray fileHash(const QString &path)
     REQUIRE(file.open(QIODevice::ReadOnly));
     return QCryptographicHash::hash(file.readAll(), QCryptographicHash::Sha256);
 }
+QJsonObject setMetadata(const QString &field, const QString &value)
+{
+    return {{key("key"), field}, {key("operation"), key("set")}, {key("value"), value}};
+}
+QJsonObject removeMetadata(const QString &field)
+{
+    return {{key("key"), field}, {key("operation"), key("remove")}};
+}
 } // namespace
+
+TEST_CASE("MCP project metadata edits exact native fields in one undo step", "[McpProjectExtras]")
+{
+    ExtrasProject project;
+    const auto title = key("meta.attr.title.markup");
+    const auto author = key("meta.attr.author.markup");
+    const auto artist = key("meta.attr.artist.markup");
+    const auto legacy = key("legacy-project-field");
+    const auto custom = QStringLiteral("meta.attr.לקוח.markup");
+    const QMap<QString, QString> initial{{title, key("Original")}, {author, key("Author")}, {artist, key("Artist")}, {legacy, key("Keep")}};
+    project.document->setMetadata(initial);
+    project.document->setModified(false);
+
+    const auto read = project.success("get_project_metadata");
+    CHECK(read.value(key("keys")).toArray() == QJsonArray::fromStringList(initial.keys()));
+    CHECK(read.value(key("metadata")).toObject().value(artist) == key("Artist"));
+    const auto originalState = project.expected();
+    const QString value = QStringLiteral("שלום 🎬 & <draft>");
+    const QJsonArray changes{setMetadata(title, value), removeMetadata(artist), setMetadata(custom, QStringLiteral("גרסה"))};
+    const auto result = project.success("edit_project_metadata", project.editMetadata(changes));
+    const auto modified = project.document->metadata();
+    CHECK(modified.value(title) == value);
+    CHECK(modified.value(author) == key("Author"));
+    CHECK(modified.value(legacy) == key("Keep"));
+    CHECK(modified.value(custom) == QStringLiteral("גרסה"));
+    CHECK_FALSE(modified.contains(artist));
+    CHECK(result.value(key("keys")).toArray() == QJsonArray::fromStringList(modified.keys()));
+    CHECK(result.value(key("changedKeys")).toArray().size() == 3);
+    CHECK(result.value(key("undoable")).toBool());
+    CHECK(project.expected() != originalState);
+    CHECK(project.document->isModified());
+    REQUIRE(project.undoStack->count() == 1);
+
+    const auto noOpState = project.expected();
+    const auto repeated = project.success("edit_project_metadata", project.editMetadata(changes));
+    CHECK_FALSE(repeated.value(key("changed")).toBool());
+    CHECK(project.expected() == noOpState);
+    CHECK(project.undoStack->count() == 1);
+    project.undoStack->undo();
+    CHECK(project.document->metadata() == initial);
+    project.undoStack->redo();
+    CHECK(project.document->metadata() == modified);
+}
+
+TEST_CASE("MCP project metadata rejects invalid batches and stale state before changing any field", "[McpProjectExtras]")
+{
+    ExtrasProject project;
+    const auto title = key("meta.attr.title.markup");
+    const auto comment = key("meta.attr.comment.markup");
+    const QMap<QString, QString> initial{{title, key("Original")}};
+    project.document->setMetadata(initial);
+    const auto good = setMetadata(title, key("Would otherwise write"));
+    const auto current = project.expected();
+    for (const auto &invalid : {removeMetadata(title), setMetadata(key("target"), key("bad")),
+                                setMetadata(key("meta.attr.bad name.markup"), key("bad")),
+                                setMetadata(comment, QStringLiteral("invalid\rmetadata")), setMetadata(comment, key(" "))}) {
+        project.failure("edit_project_metadata", project.editMetadata({good, invalid}), "INVALID_ARGUMENT");
+        CHECK(project.document->metadata() == initial);
+        CHECK(project.expected() == current);
+        CHECK(project.undoStack->count() == 0);
+    }
+    auto stale = project.editMetadata({good});
+    project.document->setMetadata({{title, key("Manual title")}});
+    project.failure("edit_project_metadata", stale, "STALE_STATE");
+    CHECK(project.document->metadata().value(title) == key("Manual title"));
+    CHECK(project.undoStack->count() == 0);
+}
+
+TEST_CASE("MCP metadata undo preserves later Project Settings edits", "[McpProjectExtras]")
+{
+    ExtrasProject project;
+    const auto title = key("meta.attr.title.markup");
+    const auto author = key("meta.attr.author.markup");
+    const auto comment = key("meta.attr.comment.markup");
+    project.document->setMetadata({{title, key("Original")}});
+    project.document->setModified(false);
+    project.success("edit_project_metadata", project.editMetadata({setMetadata(title, key("MCP")), setMetadata(author, key("AI"))}));
+    auto metadata = project.document->metadata();
+    metadata.insert(comment, key("Manual project setting"));
+    SECTION("An unrelated manual edit survives undo and redo")
+    {
+        project.document->setMetadata(metadata);
+        project.undoStack->undo();
+        CHECK(project.document->metadata().value(title) == key("Original"));
+        CHECK_FALSE(project.document->metadata().contains(author));
+        CHECK(project.document->metadata().value(comment) == key("Manual project setting"));
+        CHECK(project.document->isModified());
+        project.undoStack->redo();
+        CHECK(project.document->metadata() == metadata);
+    }
+    SECTION("A conflict retires the whole command and preserves the current map")
+    {
+        metadata.insert(title, key("Newer manual title"));
+        project.document->setMetadata(metadata);
+        project.undoStack->undo();
+        CHECK(project.document->metadata() == metadata);
+        CHECK(project.document->isModified());
+        CHECK_FALSE(project.undoStack->canRedo());
+    }
+}
 
 TEST_CASE("MCP reads native saved notes and refuses edits without the notes widget", "[McpProjectExtras]")
 {

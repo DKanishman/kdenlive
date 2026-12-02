@@ -58,6 +58,20 @@ TEST_CASE("MCP detached source preview decodes exact red and blue frames without
     CHECK(r.blue() < 30);
     CHECK(b.blue() > 220);
     CHECK(b.red() < 30);
+    blueArgs.remove(QStringLiteral("path"));
+    const auto inlineResult = project.call(QStringLiteral("get_source_preview"), blueArgs);
+    REQUIRE_FALSE(inlineResult.value(QStringLiteral("isError")).toBool());
+    const auto detail = inlineResult.value(QStringLiteral("structuredContent")).toObject();
+    CHECK(detail.value(QStringLiteral("sourceHash")) == hash);
+    CHECK(detail.value(QStringLiteral("expectedState")) == state);
+    CHECK_FALSE(detail.contains(QStringLiteral("path")));
+    const auto content = inlineResult.value(QStringLiteral("content")).toArray();
+    REQUIRE(content.size() == 2);
+    const auto inlineImage = content.at(1).toObject();
+    CHECK(inlineImage.value(QStringLiteral("type")) == QStringLiteral("image"));
+    CHECK(inlineImage.value(QStringLiteral("mimeType")) == QStringLiteral("image/png"));
+    const auto inlineBytes = QByteArray::fromBase64(inlineImage.value(QStringLiteral("data")).toString().toLatin1());
+    CHECK(QImage::fromData(inlineBytes, "PNG") == blueImage);
     CHECK(producer->position() == beforePosition);
     CHECK(project.token() == state);
     CHECK(project.undoStack->index() == history);
@@ -90,6 +104,11 @@ TEST_CASE("MCP source preview validates ranges source hashes and new output owne
     arguments[QStringLiteral("expectedState")] = project.token();
     project.rejectWithoutChange(QStringLiteral("preview_source_frame"), arguments);
     CHECK(mediaHash(output) == bytes);
+    project.rejectWithoutChange(QStringLiteral("get_source_preview"), arguments);
+    arguments.remove(QStringLiteral("path"));
+    arguments[QStringLiteral("width")] = 512;
+    arguments[QStringLiteral("height")] = 512;
+    project.rejectWithoutChange(QStringLiteral("get_source_preview"), arguments);
 }
 TEST_CASE("MCP monitor controls report absent native GUI and owned unknown jobs truthfully", "[MCP][MCPMonitors]")
 {

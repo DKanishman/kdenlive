@@ -8,6 +8,7 @@
 #include "bin/projectitemmodel.h"
 #include "core.h"
 #include "doc/kdenlivedoc.h"
+#include "kdenliveappidentity.h"
 #include "kdenlivesettings.h"
 #include "mainwindow.h"
 #include "mltconnection.h"
@@ -33,10 +34,13 @@ UrlListParamWidget::UrlListParamWidget(std::shared_ptr<AssetParameterModel> mode
     setMinimumHeight(m_list->sizeHint().height());
     // setup download
     if (!configFile.isEmpty()) {
-        m_knsbutton->setConfigFile(configFile);
-        connect(m_knsbutton, &KNSWidgets::Button::dialogFinished, this, [this, configFile](const QList<KNSCore::Entry> &changedEntries) {
+        const auto resolvedConfig = KdenliveAppIdentity::resolveKnewStuffConfig(configFile);
+        const bool refreshLumas = configFile.contains(QStringLiteral("kdenlive_wipes.knsrc")) ||
+                                  resolvedConfig.contains(QStringLiteral(KDENLIVE_COMPONENT_NAME "_wipes.knsrc"));
+        m_knsbutton->setConfigFile(resolvedConfig);
+        connect(m_knsbutton, &KNSWidgets::Button::dialogFinished, this, [this, refreshLumas](const QList<KNSCore::Entry> &changedEntries) {
             if (changedEntries.count() > 0) {
-                if (configFile.contains(QStringLiteral("kdenlive_wipes.knsrc"))) {
+                if (refreshLumas) {
                     MltConnection::refreshLumas();
                 }
                 slotRefresh();

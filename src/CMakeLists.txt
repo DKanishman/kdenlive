@@ -71,6 +71,10 @@ add_subdirectory(layouts)
 ## toplevel source code files
 list(APPEND kdenlive_SRCS
     core.cpp
+    mcp/mcpaccess.h
+    mcp/mcpfilegrants.cpp
+    mcp/mcpfilegrants.h
+    mcp/mcppreviewimage.h
     mcp/mcpserver.cpp
     mcp/mcpserver.h
     mcp/mcphelpers.h
@@ -254,8 +258,30 @@ set(ICON_FILES
 )
 ecm_add_app_icon(kdenlive ICONS ${ICON_FILES})
 
+if(MINGW AND kdenlive)
+    # windres launches its own preprocessor. The application's inherited Qt and
+    # KDE include paths can exceed the Windows command line limit in that process.
+    add_library(kdenliveWinResources OBJECT ${kdenlive})
+    set_target_properties(kdenliveWinResources PROPERTIES
+        LINKER_LANGUAGE CXX AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+    set(kdenlive $<TARGET_OBJECTS:kdenliveWinResources>)
+endif()
+
 ## Kdenlive Executable
 qt_add_executable(kdenlive MACOSX_BUNDLE main.cpp ${kdenlive_extra_SRCS} ${kdenlive})
+qt_add_resources(kdenlive knewstuff_configs
+    PREFIX "/data"
+    BASE "${KDENLIVE_KNS_CONFIG_DIR}"
+    FILES ${KDENLIVE_KNS_CONFIG_FILES}
+)
+if(KDENLIVE_WINDOWS_MCP_PREVIEW)
+    set(ui_definition "${CMAKE_CURRENT_SOURCE_DIR}/kdenliveui.rc")
+    set_source_files_properties("${ui_definition}" PROPERTIES QT_RESOURCE_ALIAS "${KDENLIVE_COMPONENT_NAME}ui.rc")
+    qt_add_resources(kdenlive mcp_preview_ui
+        PREFIX "/kxmlgui5/${KDENLIVE_COMPONENT_NAME}"
+        FILES "${ui_definition}"
+    )
+endif()
 target_include_directories(kdenlive
     PRIVATE ${CMAKE_BINARY_DIR}
     )
@@ -276,7 +302,11 @@ endif()
 
 target_link_libraries(kdenlive PUBLIC kdenliveLib kdenliveLibplugin)
 install(TARGETS kdenlive DESTINATION ${KDE_INSTALL_BINDIR})
-install(PROGRAMS mcp/kdenlive-mcp.py DESTINATION ${KDE_INSTALL_BINDIR})
+install(PROGRAMS
+    mcp/kdenlive-mcp.py
+    mcp/kdenlive-mcp-launch.py
+    DESTINATION ${KDE_INSTALL_BINDIR}
+)
 
 ## Kdenlive Lib
 target_include_directories(kdenliveLib PRIVATE

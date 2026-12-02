@@ -333,24 +333,33 @@ QJsonObject KdenliveMcpServer::callUiTool(const QString &name, const QJsonObject
     using namespace Mcp;
     if (name == QLatin1String("get_capabilities")) {
         QJsonArray direct, interactive;
-        QStringList interactiveNames;
-        for (const auto &catalog : {uiToolCatalog(), McpQuick::toolCatalog()})
-            for (const auto &entry : catalog)
-                interactiveNames.append(entry.toObject().value(QStringLiteral("name")).toString());
-        for (const auto &entry : toolCatalog()) {
-            const auto name = entry.toObject().value(QStringLiteral("name")).toString();
-            if (interactiveNames.contains(name))
-                interactive.append(name);
+        for (const auto &entry : availableToolCatalog()) {
+            const auto toolName = entry.toObject().value(QStringLiteral("name")).toString();
+            if (isInteractiveTool(toolName))
+                interactive.append(toolName);
             else
-                direct.append(name);
+                direct.append(toolName);
+        }
+        QString interactiveScope;
+        switch (m_accessMode) {
+        case McpAccess::Mode::ReadOnly:
+            interactiveScope = QStringLiteral("This endpoint exposes project inspection tools.");
+            break;
+        case McpAccess::Mode::Edit:
+            interactiveScope = QStringLiteral("Inspect native UI state and dialogs. Complete user decisions in the editor.");
+            break;
+        case McpAccess::Mode::Interactive:
+            interactiveScope = QStringLiteral("Use native actions, Qt widgets, QtQuick controls and menus. Inspect job outcomes for actions that may need "
+                                              "dialogs or external dependencies.");
+            break;
         }
         return toolResult(
             {{QStringLiteral("ok"), true},
              {QStringLiteral("version"), QStringLiteral("0.4.0")},
+             {QStringLiteral("accessMode"), accessModeName()},
              {QStringLiteral("nativeTools"), direct},
              {QStringLiteral("interactiveTools"), interactive},
-             {QStringLiteral("interactiveBridge"), QStringLiteral("Native registered actions, typed Qt widgets, QtQuick controls and menus. Actions may open "
-                                                                  "dialogs or require external dependencies; query actual job outcomes.")},
+             {QStringLiteral("interactiveBridge"), interactiveScope},
              {QStringLiteral("completeEditorCoverageVerified"), false},
              {QStringLiteral("coveragePolicy"),
               QStringLiteral(

@@ -4,6 +4,9 @@
 */
 #pragma once
 
+#include "mcpaccess.h"
+#include "mcpfilegrants.h"
+
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonObject>
@@ -31,7 +34,7 @@ class KdenliveMcpServer : public QObject
 {
     Q_OBJECT
 public:
-    explicit KdenliveMcpServer(QObject *parent = nullptr);
+    explicit KdenliveMcpServer(QObject *parent = nullptr, McpAccess::Mode accessMode = McpAccess::Mode::Interactive, McpFileGrants fileGrants = {});
     ~KdenliveMcpServer() override;
     bool start(const QString &socketName, QString *error = nullptr);
     /** Exact transport dispatcher; an empty result means no notification reply. */
@@ -42,7 +45,11 @@ private:
     void readClient();
     void send(const QJsonObject &response);
     QJsonObject snapshot();
-    QJsonObject callTool(const QString &name, const QJsonObject &arguments);
+    QJsonObject callTool(const QString &name, QJsonObject arguments);
+    QString accessModeName() const;
+    McpAccess::Decision toolAccess(const QString &name) const;
+    QJsonArray availableToolCatalog() const;
+    static bool isInteractiveTool(const QString &name);
     static QJsonArray toolCatalog();
     static QJsonArray timelineToolCatalog();
     QJsonObject callTimelineTool(const QString &, const QJsonObject &, const QJsonObject &);
@@ -90,6 +97,8 @@ private:
     QPointer<KdenliveDoc> m_document;
     std::weak_ptr<TimelineItemModel> m_timeline;
     QMetaObject::Connection m_undoConnection;
+    const McpAccess::Mode m_accessMode;
+    const McpFileGrants m_fileGrants;
     const QString m_sessionId;
     quint64 m_epoch{0};
     quint64 m_revision{0};

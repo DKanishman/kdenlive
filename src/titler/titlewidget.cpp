@@ -17,6 +17,7 @@
 #include "doc/kdenlivedoc.h"
 #include "doc/kthumb.h"
 #include "gradientwidget.h"
+#include "kdenliveappidentity.h"
 #include "kdenlivesettings.h"
 #include "mainwindow.h"
 #include "monitor/monitor.h"
@@ -499,7 +500,7 @@ TitleWidget::TitleWidget(const QUrl &url, QString projectTitlePath, Monitor *mon
     m_buttonSave->setShortcut(Qt::CTRL | Qt::Key_S);
     connect(m_buttonSave, &QAction::triggered, this, [this]() { saveTitle(); }, Qt::QueuedConnection);
 
-    m_buttonDownload = new KNSWidgets::Action(i18n("Download New Title Templates…"), QStringLiteral(":data/kdenlive_titles.knsrc"), this);
+    m_buttonDownload = new KNSWidgets::Action(i18n("Download New Title Templates…"), KdenliveAppIdentity::knewStuffConfig(u"titles"), this);
     m_buttonDownload->setShortcut(Qt::ALT | Qt::Key_D);
     m_toolbar->addAction(m_buttonDownload);
     connect(m_buttonDownload, &KNSWidgets::Action::dialogFinished, this, [&](const QList<KNSCore::Entry> &changedEntries) {

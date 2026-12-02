@@ -15,6 +15,7 @@
 #include "dialogs/renderpresetdialog.h"
 #include "dialogs/wizard.h"
 #include "doc/kdenlivedoc.h"
+#include "kdenliveappidentity.h"
 #include "kdenlivesettings.h"
 #include "mainwindow.h"
 #include "monitor/monitor.h"
@@ -316,6 +317,7 @@ RenderWidget::RenderWidget(bool enableProxy, QWidget *parent)
     , m_blockProcessing(false)
 {
     m_view.setupUi(this);
+    m_view.m_knsbutton->setConfigFile(KdenliveAppIdentity::knewStuffConfig(u"renderprofiles"));
     int size = style()->pixelMetric(QStyle::PM_SmallIconSize);
     QSize iconSize(size, size);
     KMemoryInfo memInfo;
@@ -2868,8 +2870,10 @@ void RenderWidget::updateMetadataToolTip()
     while (i.hasNext()) {
         i.next();
         QString metaName = i.key().section(QLatin1Char('.'), 2, 2);
+        if (metaName.isEmpty()) metaName = i.key();
+        if (metaName.isEmpty()) continue;
         metaName[0] = metaName[0].toUpper();
-        tipText.append(QStringLiteral("%1: <b>%2</b><br/>").arg(metaName, i.value()));
+        tipText.append(QStringLiteral("%1: <b>%2</b><br/>").arg(metaName.toHtmlEscaped(), i.value().toHtmlEscaped()));
     }
     m_view.edit_metadata->setToolTip(tipText);
 }

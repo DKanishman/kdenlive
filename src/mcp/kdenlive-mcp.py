@@ -4,8 +4,9 @@
 """Local stdio bridge to an explicitly enabled Kdenlive MCP socket.
 
 Python 3.10+; standard library only. Windows accepts a local Qt socket name;
-Unix accepts an absolute AF_UNIX path. There is no network transport, process
-execution, automatic reconnect, or request replay.
+Unix accepts an absolute AF_UNIX path. Legacy requests are relayed unchanged.
+Modern stdio requests are translated to the editor's private legacy protocol.
+There is no network transport, automatic reconnect, or request replay.
 
 A single daemon worker owns blocking pipe/socket I/O. The main thread enforces
 one deadline for connection, send and response. An expired transaction terminates
@@ -17,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import hashlib
 import json
 import math
 import os
@@ -37,6 +39,21 @@ MAX_JSON_DEPTH = 1024
 MAX_ID_BYTES = MAX_FRAME_BYTES - 2048
 READ_CHUNK_BYTES = 65536
 ERROR_PIPE_BUSY = 231
+MODERN_VERSION = "2026-07-28"
+NATIVE_VERSIONS = ("2025-11-25", "2025-06-18")
+PROTOCOL_VERSION_KEY = "io.modelcontextprotocol/protocolVersion"
+CLIENT_INFO_KEY = "io.modelcontextprotocol/clientInfo"
+CLIENT_CAPABILITIES_KEY = "io.modelcontextprotocol/clientCapabilities"
+SERVER_INFO_KEY = "io.modelcontextprotocol/serverInfo"
+SERVER_INFO = {"name": "kdenlive-mcp-bridge", "version": "0.5.0"}
+PRIVATE_CACHE_HINTS = {"ttlMs": 0, "cacheScope": "private"}
+TOOLS_PAGE_SIZE = 32
+TOOL_CURSOR = re.compile(r"([a-f0-9]{64}):([0-9]{1,8})")
+# The editor can fill its 1 MiB frame. Leave bounded room for the public
+# response's result type, server identity and original client request ID.
+MAX_MODERN_RESPONSE_BYTES = MAX_FRAME_BYTES + 2 * 1024
+MAX_MODERN_ID_BYTES = 1024
+MODERN_BRIDGE_ERROR = 1001
 
 
 class Transport(Protocol):
@@ -76,7 +93,14 @@ def load_json(data: bytes) -> object:
             depth -= 1
     def invalid_constant(value: str) -> None:
         raise ValueError("Non-finite JSON number")
-    return json.loads(data.decode("utf-8"), parse_constant=invalid_constant)
+
+    def finite_float(value: str) -> float:
+        parsed = float(value)
+        if not math.isfinite(parsed):
+            invalid_constant(value)
+        return parsed
+
+    return json.loads(data.decode("utf-8"), parse_constant=invalid_constant, parse_float=finite_float)
 
 
 def valid_id(value: object) -> bool:
@@ -108,7 +132,7 @@ def request_error(value: object) -> str | None:
 
 
 def rpc_error(request_id: object, code: int, message: str,
-              data: dict[str, object] | None = None) -> bytes:
+              data: object = None) -> bytes:
     if not id_fits(request_id):
         request_id = None
     error: dict[str, object] = {"code": code, "message": message[:256]}
@@ -117,6 +141,16 @@ def rpc_error(request_id: object, code: int, message: str,
     return json.dumps({"jsonrpc": "2.0", "id": request_id, "error": error},
                       ensure_ascii=True, separators=(",", ":"),
                       allow_nan=False).encode("ascii") + b"\n"
+
+
+def encode_json(value: object, *, sort_keys: bool = False) -> bytes:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"),
+                      allow_nan=False, sort_keys=sort_keys).encode("utf-8", "backslashreplace")
+
+
+def write_message(output: BinaryIO, message: bytes) -> None:
+    output.write(message)
+    output.flush()
 
 
 class SocketTransport:
@@ -360,7 +394,7 @@ class NativeChannel:
                 transport.close()
 
     def exchange(self, frame: bytes, has_id: bool, request_id: object,
-                 timeout: float, output: BinaryIO) -> None:
+                 timeout: float, output: BinaryIO | None = None) -> bytes | None:
         deadline = time.monotonic() + timeout
         self.commands.put_nowait((frame, has_id, request_id, deadline))
         while True:
@@ -372,10 +406,10 @@ class NativeChannel:
             except queue.Empty as error:
                 raise BridgeFailure("Local Kdenlive request deadline expired.", True) from error
             if event[0] == "frame":
-                output.write(event[1] + b"\n")
-                output.flush()
+                if output is not None:
+                    write_message(output, event[1] + b"\n")
                 if event[2]:
-                    return
+                    return event[1]
             elif event[0] == "done":
                 return
             else:
@@ -391,9 +425,223 @@ class NativeChannel:
         self.thread.join(timeout=0.05)
 
 
+class StdioProtocol:
+    """Adapt the modern wire without changing editor state or retry behavior."""
+
+    def __init__(self, connector: Callable[[float], Transport], timeout: float):
+        self.connector = connector
+        self.timeout = timeout
+        self.channel = None
+        self.legacy_initialized = False
+        self.modern_seen = False
+        self.native_initialized = False
+        self.next_request_id = 0
+
+    def native_channel(self) -> NativeChannel:
+        if self.channel is None:
+            self.channel = NativeChannel(self.connector)
+        return self.channel
+
+    def is_modern(self, request: dict) -> bool:
+        params = request.get("params")
+        meta = params.get("_meta") if isinstance(params, dict) else None
+        # After a modern probe, a bare tools/call must not inherit the private
+        # initialize performed by the bridge. A client can choose legacy mode
+        # explicitly via initialize while the private channel is still new.
+        return (request["method"] == "server/discover"
+                or (isinstance(meta, dict) and any(key in meta for key in (
+                    PROTOCOL_VERSION_KEY, CLIENT_INFO_KEY, CLIENT_CAPABILITIES_KEY)))
+                or (self.modern_seen and not self.legacy_initialized
+                    and request["method"] != "initialize"))
+
+    def native_request(self, method: str, params: dict, deadline: float) -> dict:
+        self.next_request_id += 1
+        request_id = f"kdenlive-bridge-{self.next_request_id}"
+        try:
+            frame = encode_json({"jsonrpc": "2.0", "id": request_id, "method": method,
+                                 "params": params})
+        except (RecursionError, ValueError, UnicodeError) as error:
+            raise BridgeFailure("Request cannot be encoded for the editor.", False) from error
+        if len(frame) > MAX_FRAME_BYTES:
+            raise BridgeFailure("Request exceeds the editor's 1 MiB frame limit.", False)
+        timeout = deadline - time.monotonic()
+        if timeout <= 0:
+            raise BridgeFailure("Local Kdenlive request deadline expired before sending.", False)
+        response = self.native_channel().exchange(frame, True, request_id, timeout)
+        # The channel already checked JSON-RPC shape and the private ID.
+        return load_json(response)
+
+    def initialize_native(self, deadline: float) -> None:
+        if self.native_initialized:
+            return
+        params = {"protocolVersion": NATIVE_VERSIONS[0], "capabilities": {},
+                  "clientInfo": SERVER_INFO}
+        try:
+            response = self.native_request("initialize", params, deadline)
+            result = response.get("result")
+            if (not isinstance(result, dict) or result.get("protocolVersion") not in NATIVE_VERSIONS
+                    or not isinstance(result.get("capabilities"), dict)
+                    or not isinstance(result["capabilities"].get("tools"), dict)):
+                raise BridgeFailure("Kdenlive did not negotiate the required native tools protocol.", False)
+            timeout = deadline - time.monotonic()
+            if timeout <= 0:
+                raise BridgeFailure("Local Kdenlive request deadline expired before sending.", False)
+            self.native_channel().exchange(
+                b'{"jsonrpc":"2.0","method":"notifications/initialized"}', False, None, timeout)
+        except BridgeFailure as error:
+            # The public request never reached the editor if setup failed.
+            raise BridgeFailure(str(error), False) from error
+        self.native_initialized = True
+
+    def relay_legacy(self, frame: bytes, request: dict, output: BinaryIO) -> None:
+        response = self.native_channel().exchange(
+            frame, "id" in request, request.get("id"), self.timeout, output)
+        if request["method"] == "initialize" and response is not None:
+            result = load_json(response).get("result")
+            if isinstance(result, dict) and result.get("protocolVersion") in NATIVE_VERSIONS:
+                self.legacy_initialized = self.native_initialized = True
+
+    def handle_modern(self, request: dict, output: BinaryIO) -> None:
+        self.modern_seen = True
+        if "id" not in request:
+            # Calls on the private native dispatcher are sequential. Running
+            # jobs have their own explicit cancellation tools and job IDs.
+            return
+        request_id = request["id"]
+        if ((not isinstance(request_id, str) and type(request_id) is not int)
+                or len(encode_json(request_id)) > MAX_MODERN_ID_BYTES):
+            write_message(output, rpc_error(None, -32600, "Modern MCP requires a bounded string or integer ID."))
+            return
+
+        method = request["method"]
+        params = request.get("params")
+        meta = params.get("_meta") if isinstance(params, dict) else None
+        version = meta.get(PROTOCOL_VERSION_KEY) if isinstance(meta, dict) else None
+        if not isinstance(version, str) or not 0 < len(version) <= 64:
+            write_message(output, rpc_error(request_id, -32602, "Missing or invalid MCP protocol version metadata."))
+            return
+        if version != MODERN_VERSION:
+            write_message(output, rpc_error(request_id, -32022, "Unsupported protocol version", {
+                "supported": [MODERN_VERSION], "requested": version}))
+            return
+        if (not isinstance(meta.get(CLIENT_CAPABILITIES_KEY), dict)
+                or (CLIENT_INFO_KEY in meta and not valid_implementation(meta[CLIENT_INFO_KEY]))):
+            write_message(output, rpc_error(request_id, -32602, "Missing or invalid MCP client metadata."))
+            return
+
+        # Keep per-request metadata on the public boundary. Native permission
+        # and state checks still run for every tool sent to the editor.
+        params = {key: value for key, value in params.items() if key != "_meta"}
+        validation = modern_params_error(method, params)
+        if validation:
+            write_message(output, rpc_error(request_id, *validation))
+            return
+        if method == "server/discover":
+            self.modern_result(output, request_id, {
+                "supportedVersions": [MODERN_VERSION], "capabilities": {"tools": {}},
+                "instructions": "Native Kdenlive tools. Use get_info to check the live editor, "
+                "get_state for an expectedState token, and job status to verify completion. "
+                "Reconcile editor state after an interrupted edit before trying again.",
+                **PRIVATE_CACHE_HINTS})
+            return
+
+        deadline = time.monotonic() + self.timeout
+        self.initialize_native(deadline)
+        cursor = params.pop("cursor", None) if method == "tools/list" else None
+        try:
+            response = self.native_request(method, params, deadline)
+        except BridgeFailure as error:
+            if method == "tools/call":
+                raise
+            raise BridgeFailure(str(error), False) from error
+        if "error" in response:
+            error = response["error"]
+            # The native endpoint predates some modern reserved error codes.
+            code = -32603 if -32099 <= error["code"] <= -32000 else error["code"]
+            try:
+                message = rpc_error(request_id, code, error["message"], error.get("data"))
+            except (ValueError, RecursionError):
+                message = rpc_error(request_id, code, error["message"])
+            if len(message) > MAX_MODERN_RESPONSE_BYTES + 1:
+                message = rpc_error(request_id, code, error["message"])
+            write_message(output, message)
+            return
+        result = response["result"]
+        if not isinstance(result, dict):
+            raise BridgeFailure("Kdenlive returned an invalid tool result.", method == "tools/call")
+        if method == "tools/list":
+            result = self.tool_page(result.get("tools"), cursor)
+            if result is None:
+                write_message(output, rpc_error(request_id, -32602, "Invalid or stale tool catalog cursor."))
+                return
+        self.modern_result(output, request_id, result, uncertain=method == "tools/call")
+
+    def tool_page(self, tools: object, cursor: str | None) -> dict | None:
+        if not isinstance(tools, list) or not all(
+                isinstance(tool, dict) and isinstance(tool.get("name"), str) for tool in tools):
+            raise BridgeFailure("Kdenlive returned an invalid tool catalog.", False)
+        tools = sorted(tools, key=lambda tool: tool["name"])
+        try:
+            digest = hashlib.sha256(encode_json(tools, sort_keys=True)).hexdigest()
+        except (RecursionError, ValueError) as error:
+            raise BridgeFailure("Cannot encode the native tool catalog.", False) from error
+        offset = 0
+        if cursor is not None:
+            match = TOOL_CURSOR.fullmatch(cursor)
+            if match is None or match[1] != digest:
+                return None
+            offset = int(match[2])
+            if not 0 < offset < len(tools) or offset % TOOLS_PAGE_SIZE:
+                return None
+        end = offset + TOOLS_PAGE_SIZE
+        result = {"tools": tools[offset:end], **PRIVATE_CACHE_HINTS}
+        if end < len(tools):
+            result["nextCursor"] = f"{digest}:{end}"
+        return result
+
+    def modern_result(self, output: BinaryIO, request_id: object, result: dict,
+                      *, uncertain: bool = False) -> None:
+        meta = result.get("_meta")
+        result = {**result, "resultType": "complete", "_meta": {
+            **(meta if isinstance(meta, dict) else {}), SERVER_INFO_KEY: SERVER_INFO}}
+        try:
+            message = encode_json({"jsonrpc": "2.0", "id": request_id, "result": result})
+        except (RecursionError, ValueError, UnicodeError) as error:
+            raise BridgeFailure("Cannot encode the native MCP result.", uncertain) from error
+        if len(message) > MAX_MODERN_RESPONSE_BYTES:
+            raise BridgeFailure("Native result exceeds the public MCP response limit.", uncertain)
+        write_message(output, message + b"\n")
+
+    def close(self) -> None:
+        if self.channel is not None:
+            self.channel.close()
+
+
+def valid_implementation(value: object) -> bool:
+    return (isinstance(value, dict) and isinstance(value.get("name"), str)
+            and isinstance(value.get("version"), str))
+
+
+def modern_params_error(method: str, params: dict) -> tuple[int, str] | None:
+    if method in ("ping", "server/discover"):
+        return (-32602, "This method only accepts protocol metadata.") if params else None
+    if method == "tools/list":
+        if params.keys() - {"cursor"}:
+            return -32602, "Expected an optional tool catalog cursor."
+        if "cursor" in params and not (isinstance(params["cursor"], str) and TOOL_CURSOR.fullmatch(params["cursor"])):
+            return -32602, "Expected a cursor returned by tools/list."
+        return None
+    if method == "tools/call":
+        if (params.keys() - {"name", "arguments"} or not isinstance(params.get("name"), str)
+                or ("arguments" in params and not isinstance(params["arguments"], dict))):
+            return -32602, "Expected a tool name and optional object arguments."
+        return None
+    return -32601, "Method not found."
+
+
 def run_proxy(input_stream: BinaryIO, output: BinaryIO, diagnostics: TextIO,
               connector: Callable[[float], Transport], timeout: float) -> int:
-    channel = None
+    protocol = StdioProtocol(connector, timeout)
     try:
         while True:
             raw = input_stream.readline(MAX_FRAME_BYTES + 2)
@@ -425,20 +673,23 @@ def run_proxy(input_stream: BinaryIO, output: BinaryIO, diagnostics: TextIO,
                                            -32600, error))
                     output.flush()
                 continue
-            has_id = "id" in value
-            request_id = value.get("id")
-            if channel is None:
-                channel = NativeChannel(connector)
+            modern = protocol.is_modern(value)
             try:
-                channel.exchange(frame, has_id, request_id, timeout, output)
+                if modern:
+                    protocol.handle_modern(value, output)
+                else:
+                    protocol.relay_legacy(frame, value, output)
             except BridgeFailure as error:
-                if has_id:
-                    output.write(rpc_error(request_id, -32001, str(error), {
+                if "id" in value:
+                    # Retain the legacy bridge's established custom error code.
+                    # Modern MCP reserves separate application errors outside
+                    # JSON-RPC's reserved code range.
+                    code = MODERN_BRIDGE_ERROR if modern else -32001
+                    write_message(output, rpc_error(value["id"], code, str(error), {
                         "outcome": "uncertain" if error.uncertain else "not_sent",
                         "retrySafe": not error.uncertain,
                         "proxyTerminating": True,
                     }))
-                    output.flush()
                 diagnostics.write("Kdenlive MCP bridge stopped: " + str(error) + "\n")
                 diagnostics.flush()
                 return 1
@@ -446,8 +697,7 @@ def run_proxy(input_stream: BinaryIO, output: BinaryIO, diagnostics: TextIO,
         diagnostics.write("Kdenlive MCP stdio closed: " + str(error) + "\n")
         return 1
     finally:
-        if channel is not None:
-            channel.close()
+        protocol.close()
 
 
 def timeout_value(value: str) -> float:

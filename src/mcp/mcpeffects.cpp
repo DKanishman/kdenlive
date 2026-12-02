@@ -275,7 +275,8 @@ std::shared_ptr<AbstractEffectItem> findEffect(const std::shared_ptr<EffectStack
         if (auto found = find(stack->getEffectStackRow(row))) return found;
     return {};
 }
-bool validateParameter(const std::shared_ptr<AssetParameterModel> &model, const QString &name, const QJsonValue &value, QString &converted, QString &reason)
+bool validateParameter(const std::shared_ptr<AssetParameterModel> &model, const QString &name, const QJsonValue &value, QString &converted, QString &reason,
+                       const McpFileGrants *grants, bool &fileGrantDenied)
 {
     const auto ix = model->getParamIndexFromName(name);
     if (!ix.isValid()) {
@@ -313,6 +314,15 @@ bool validateParameter(const std::shared_ptr<AssetParameterModel> &model, const 
     if (type == ParamType::Url || type == ParamType::UrlList) {
         const auto choices = model->data(ix, AssetParameterModel::ListValuesRole).toStringList();
         if (!converted.isEmpty() && !choices.contains(converted)) {
+            if (grants) {
+                const auto grantedPath = grants->resolve(converted);
+                if (grantedPath.isEmpty()) {
+                    fileGrantDenied = true;
+                    reason = QStringLiteral("Use an approved MCP file directory for native parameter: ") + name;
+                    return false;
+                }
+                converted = grantedPath;
+            }
             const QFileInfo file(converted);
             if (!file.isAbsolute() || !file.isFile() || file.isSymLink()) {
                 reason = QStringLiteral("Use a native choice or an existing absolute local file: ") + name;
@@ -322,7 +332,8 @@ bool validateParameter(const std::shared_ptr<AssetParameterModel> &model, const 
     }
     return true;
 }
-bool applyParameters(const std::shared_ptr<AssetParameterModel> &model, const QJsonObject &object, Fun &undo, Fun &redo, QString &reason)
+bool applyParameters(const std::shared_ptr<AssetParameterModel> &model, const QJsonObject &object, Fun &undo, Fun &redo, QString &reason,
+                     const McpFileGrants *grants, bool &fileGrantDenied)
 {
     if (object.isEmpty() || object.size() > 128) {
         reason = QStringLiteral("Use 1-128 named native parameters.");
@@ -331,7 +342,7 @@ bool applyParameters(const std::shared_ptr<AssetParameterModel> &model, const QJ
     paramVector before, after;
     for (auto i = object.begin(); i != object.end(); ++i) {
         QString value;
-        if (!validateParameter(model, i.key(), i.value(), value, reason)) return false;
+        if (!validateParameter(model, i.key(), i.value(), value, reason, grants, fileGrantDenied)) return false;
         before.append({i.key(), model->getParamFromName(i.key())});
         // Animated constants need an explicit native keyframe to survive native paste/save serialization.
         const auto type = model->data(model->getParamIndexFromName(i.key()), AssetParameterModel::TypeRole).value<ParamType>();
@@ -870,11 +881,16 @@ QJsonObject KdenliveMcpServer::callEffectTool(const QString &name, const QJsonOb
         data.insert(QStringLiteral("state"), snapshot());
         return toolResult(data);
     };
-    auto failedTransaction = [this, &state](Fun &undo, const QString &message) {
+    const auto *grants = m_accessMode == McpAccess::Mode::Edit ? &m_fileGrants : nullptr;
+    bool fileGrantDenied = false;
+    const auto parameterFailure = [&state, &fileGrantDenied](const QString &message) {
+        return failure(fileGrantDenied ? QStringLiteral("FILE_GRANT_DENIED") : QStringLiteral("INVALID_ARGUMENT"), message, state);
+    };
+    auto failedTransaction = [this, &fileGrantDenied](Fun &undo, const QString &message) {
         if (!undo())
             return failure(QStringLiteral("ROLLBACK_FAILED"), message + QStringLiteral(" Native rollback also failed; inspect state before further editing."),
                            snapshot());
-        return failure(QStringLiteral("EDIT_FAILED"), message, snapshot());
+        return failure(fileGrantDenied ? QStringLiteral("FILE_GRANT_DENIED") : QStringLiteral("EDIT_FAILED"), message, snapshot());
     };
     if (name == QLatin1String("get_effect_stack") || name == QLatin1String("edit_effect") || name == QLatin1String("set_effect_keyframes") ||
         name == QLatin1String("start_effect_analysis")) {
@@ -1045,8 +1061,8 @@ QJsonObject KdenliveMcpServer::callEffectTool(const QString &name, const QJsonOb
                     if (!values.contains(i.key()))
                         return failure(QStringLiteral("INVALID_ARGUMENT"), QStringLiteral("Missing animated parameter: ") + i.key(), state);
                     QString converted;
-                    if (!validateParameter(effect, i.key(), values.value(i.key()), converted, reason))
-                        return failure(QStringLiteral("INVALID_ARGUMENT"), reason, state);
+                    if (!validateParameter(effect, i.key(), values.value(i.key()), converted, reason, grants, fileGrantDenied))
+                        return parameterFailure(reason);
                     if (i.value().first == ParamType::Roto_spline) {
                         if (type != int(mlt_keyframe_linear))
                             return failure(QStringLiteral("INVALID_ARGUMENT"), QStringLiteral("Native rotoscoping supports Linear interpolation only."), state);
@@ -1068,7 +1084,7 @@ QJsonObject KdenliveMcpServer::callEffectTool(const QString &name, const QJsonOb
                 params.insert(i.key(), i.value().join(QLatin1Char(';')));
             for (auto i = rotoAnimations.begin(); i != rotoAnimations.end(); ++i)
                 params.insert(i.key(), QString::fromUtf8(QJsonDocument(i.value()).toJson(QJsonDocument::Compact)));
-            if (!applyParameters(effect, params, undo, redo, reason)) return failure(QStringLiteral("INVALID_ARGUMENT"), reason, state);
+            if (!applyParameters(effect, params, undo, redo, reason, grants, fileGrantDenied)) return parameterFailure(reason);
             effect->prepareKeyframes();
         } else if (operation == QLatin1String("add")) {
             QString assetId;
@@ -1082,7 +1098,7 @@ QJsonObject KdenliveMcpServer::callEffectTool(const QString &name, const QJsonOb
             if (arguments.contains(QStringLiteral("parameters"))) {
                 effect = std::dynamic_pointer_cast<EffectItemModel>(stack->getEffectStackRow(stack->rowCount() - 1));
                 if (!effect || !arguments.value(QStringLiteral("parameters")).isObject() ||
-                    !applyParameters(effect, arguments.value(QStringLiteral("parameters")).toObject(), undo, redo, reason))
+                    !applyParameters(effect, arguments.value(QStringLiteral("parameters")).toObject(), undo, redo, reason, grants, fileGrantDenied))
                     return failedTransaction(undo, QStringLiteral("Effect parameter setup failed: ") + reason);
             }
         } else if (operation == QLatin1String("remove")) {
@@ -1116,8 +1132,8 @@ QJsonObject KdenliveMcpServer::callEffectTool(const QString &name, const QJsonOb
             if (!redo()) return failedTransaction(undo, QStringLiteral("Native stack activation failed."));
         } else if (operation == QLatin1String("parameters")) {
             if (!effect || !arguments.value(QStringLiteral("parameters")).isObject() ||
-                !applyParameters(effect, arguments.value(QStringLiteral("parameters")).toObject(), undo, redo, reason))
-                return failure(QStringLiteral("INVALID_ARGUMENT"), reason.isEmpty() ? QStringLiteral("Choose an effect and named parameters.") : reason, state);
+                !applyParameters(effect, arguments.value(QStringLiteral("parameters")).toObject(), undo, redo, reason, grants, fileGrantDenied))
+                return parameterFailure(reason.isEmpty() ? QStringLiteral("Choose an effect and named parameters.") : reason);
         } else if (operation == QLatin1String("zone")) {
             int start = 0, end = 0;
             if (!effect || !integer(arguments, QStringLiteral("inFrame"), 0, MaxFrame, start) ||
@@ -1221,7 +1237,8 @@ QJsonObject KdenliveMcpServer::callEffectTool(const QString &name, const QJsonOb
             return failure(QStringLiteral("INVALID_ARGUMENT"), QStringLiteral("Unknown composition operation."), state);
         if (operation == QLatin1String("parameters") || arguments.contains(QStringLiteral("parameters"))) {
             if (operation == QLatin1String("delete") || !arguments.value(QStringLiteral("parameters")).isObject() ||
-                !applyParameters(timeline->getCompositionParameterModel(id), arguments.value(QStringLiteral("parameters")).toObject(), undo, redo, reason))
+                !applyParameters(timeline->getCompositionParameterModel(id), arguments.value(QStringLiteral("parameters")).toObject(), undo, redo, reason,
+                                 grants, fileGrantDenied))
                 return failedTransaction(undo, QStringLiteral("Composition parameters failed: ") + reason);
         }
         if (!timelineConsistent(timeline)) return failedTransaction(undo, QStringLiteral("Native composition consistency check failed."));
@@ -1277,7 +1294,7 @@ QJsonObject KdenliveMcpServer::callEffectTool(const QString &name, const QJsonOb
             return failure(QStringLiteral("INVALID_ARGUMENT"), QStringLiteral("Unknown mix operation."), state);
         if (operation == QLatin1String("parameters") || arguments.contains(QStringLiteral("parameters"))) {
             if (operation == QLatin1String("remove") || !arguments.value(QStringLiteral("parameters")).isObject() ||
-                !applyParameters(track->mixModel(second), arguments.value(QStringLiteral("parameters")).toObject(), undo, redo, reason))
+                !applyParameters(track->mixModel(second), arguments.value(QStringLiteral("parameters")).toObject(), undo, redo, reason, grants, fileGrantDenied))
                 return failedTransaction(undo, QStringLiteral("Mix parameters failed: ") + reason);
         }
         if (!timelineConsistent(timeline)) return failedTransaction(undo, QStringLiteral("Native mix consistency check failed."));

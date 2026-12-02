@@ -11,6 +11,7 @@ SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
 #include "doc/docundostack.hpp"
 #include "doc/kdenlivedoc.h"
 #include "jobs/cliploadtask.h"
+#include "kdenliveappidentity.h"
 #include "kdenlivesettings.h"
 #include "mainwindow.h"
 #include "monitor/monitormanager.h"
@@ -2724,7 +2725,7 @@ void ProjectManager::releaseProjectLock()
 
 void ProjectManager::clearLockFile()
 {
-    QFile lockFile(QDir::temp().absoluteFilePath(QStringLiteral("kdenlivelock")));
+    QFile lockFile(KdenliveAppIdentity::startupLockFile());
     if (lockFile.exists()) {
         lockFile.remove();
     }

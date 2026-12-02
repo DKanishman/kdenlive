@@ -25,6 +25,7 @@ SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
 #include "doc/kdenlivedoc.h"
 #include "effects/effectsrepository.hpp"
 #include "kdenlive_debug.h"
+#include "kdenliveappidentity.h"
 #include "kdenlivesettings.h"
 #include "library/librarywidget.h"
 #include "localeHandling.h"
@@ -166,7 +167,7 @@ bool Core::build(LinuxPackageType packageType, bool testMode, bool debugMode, bo
         firstRun = !initialGroup.exists();
         // TODO: Check for upgrades
 
-        QFile lockFile(QDir::temp().absoluteFilePath(QStringLiteral("kdenlivelock")));
+        QFile lockFile(KdenliveAppIdentity::startupLockFile());
         if (lockFile.exists()) {
             // a previous instance crashed, propose some actions
             if (KdenliveSettings::gpu_accel()) {
@@ -179,9 +180,7 @@ bool Core::build(LinuxPackageType packageType, bool testMode, bool debugMode, bo
             } else {
                 // if first run, no need to reset config, keep lock file
                 if (firstRun) {
-                    const QString configFile = QStandardPaths::locate(QStandardPaths::GenericDataLocation, QStringLiteral("kxmlgui5/kdenlive/kdenliveui.rc"));
-                    // Check if a previous kdenliveui.rc file exists, so propose to erase
-                    showRecovery = !configFile.isEmpty();
+                    showRecovery = !KdenliveAppIdentity::existingUiCustomization().isEmpty();
                 } else {
                     showRecovery = true;
                 }
@@ -294,7 +293,7 @@ void Core::buildSplash(bool firstRun, bool showWelcome, bool showCrashRecovery, 
             if (m_splash->hasEventLoop() || !m_guiConstructed) {
                 QMetaObject::invokeMethod(this, "cleanRestart", Qt::QueuedConnection, Q_ARG(bool, false));
             } else {
-                QFile lockFile(QDir::temp().absoluteFilePath(QStringLiteral("kdenlivelock")));
+                QFile lockFile(KdenliveAppIdentity::startupLockFile());
                 lockFile.remove();
                 m_splash->deleteLater();
                 delete m_mainWindow;
@@ -509,7 +508,7 @@ void Core::cleanRestart(bool cleanAndRestart)
     qDebug() << "::: STARTING CLEAN RESTART: " << cleanAndRestart;
     delete m_splash;
     m_loop.quit();
-    QFile lockFile(QDir::temp().absoluteFilePath(QStringLiteral("kdenlivelock")));
+    QFile lockFile(KdenliveAppIdentity::startupLockFile());
     lockFile.remove();
     int timeout = 0;
     if (cleanAndRestart) {

@@ -11,6 +11,7 @@
 #include "mainwindow.h"
 #include "mcphelpers.h"
 #include "mcpmedia.h"
+#include "mcppreviewimage.h"
 #include "mcpquick.h"
 #include "monitor/monitor.h"
 #include "monitor/monitormanager.h"
@@ -412,16 +413,24 @@ QJsonArray toolCatalog()
                             {key("inFrame"), typed("integer", "Required inclusive in for set_zone; optional paired source-open zone.")},
                             {key("outFrameExclusive"), typed("integer", "Required exclusive out for set_zone; optional paired source-open zone.")}},
                            {key("expectedState"), key("expectedMonitor"), key("monitor"), key("operation")}));
+    QJsonObject previewProperties{{key("expectedState"), typed("string", "Fresh native project state token.")},
+                                  {key("binId"), typed("string", "Ready native bin source ID.")},
+                                  {key("frame"), typed("integer", "Exact source frame in project time base.")},
+                                  {key("expectedSourceHash"), typed("string", "Optional sourceHash from prior source/monitor readback.")}};
+    QJsonObject inlineProperties = previewProperties;
+    inlineProperties.insert(key("width"), typed("integer", "Optional output width, 8-512. Total image size cannot exceed 131072 pixels."));
+    inlineProperties.insert(key("height"), typed("integer", "Optional output height, 8-512. Total image size cannot exceed 131072 pixels."));
+    tools.append(Mcp::tool(key("get_source_preview"),
+                           key("Read an exact frame from a ready native bin source as an inline MCP PNG image with source provenance. Uses a detached "
+                               "decoder and does not write a file or change the live monitor."),
+                           inlineProperties, {key("expectedState"), key("binId"), key("frame")}, true));
+    previewProperties.insert(key("path"), typed("string", "Absolute NEW local PNG output path."));
+    previewProperties.insert(key("width"), typed("integer", "Optional output width, 8-4096."));
+    previewProperties.insert(key("height"), typed("integer", "Optional output height, 8-4096."));
     tools.append(Mcp::tool(key("preview_source_frame"),
                            key("Decode an explicit ready native bin source frame using a detached producer and save a NEW PNG. Live monitor selection, "
                                "position and playback are untouched. sourceHash records native source state and file metadata."),
-                           {{key("expectedState"), typed("string", "Fresh native project state token.")},
-                            {key("binId"), typed("string", "Ready native bin source ID.")},
-                            {key("frame"), typed("integer", "Exact source frame in project time base.")},
-                            {key("path"), typed("string", "Absolute NEW local PNG output path.")},
-                            {key("width"), typed("integer", "Optional output width, 8-4096.")},
-                            {key("height"), typed("integer", "Optional output height, 8-4096.")},
-                            {key("expectedSourceHash"), typed("string", "Optional sourceHash from prior source/monitor readback.")}},
+                            previewProperties,
                            {key("expectedState"), key("binId"), key("frame"), key("path")}));
     return tools;
 }
@@ -467,16 +476,22 @@ QJsonObject callTool(QObject *owner, const QString &name, const QJsonObject &arg
         return reject("STALE_STATE", key("Refresh get_state before native source or monitor operations."));
     if (!nativeState.value(key("ready")).toBool() || !pCore->currentDoc() || !pCore->projectManager()->getTimeline())
         return reject("NOT_READY", key("Open a native project before source or monitor operations."));
-    if (name == key("preview_source_frame")) {
+    const bool inlinePreview = name == key("get_source_preview");
+    if (inlinePreview || name == key("preview_source_frame")) {
         const QString binId = arguments.value(key("binId")).toString();
         const auto source = pCore->projectItemModel()->hasClip(binId) ? pCore->projectItemModel()->getClipByBinID(binId) : nullptr;
         if (!source || !source->statusReady()) return reject("MEDIA_NOT_READY", key("Use a ready native bin source."));
         int frame = -1, width = 320, height = 180;
         QString path;
+        const int maxDimension = inlinePreview ? McpPreviewImage::MaxDimension : 4096;
         if (!Mcp::integer(arguments, key("frame"), 0, qMax(0, source->getFramePlaytime() - 1), frame) ||
-            (arguments.contains(key("width")) && !Mcp::integer(arguments, key("width"), 8, 4096, width)) ||
-            (arguments.contains(key("height")) && !Mcp::integer(arguments, key("height"), 8, 4096, height)) || !newPng(arguments.value(key("path")), path))
-            return reject("INVALID_ARGUMENT", key("Choose an exact valid source frame, bounded dimensions and a NEW local PNG path."));
+            (arguments.contains(key("width")) && !Mcp::integer(arguments, key("width"), 8, maxDimension, width)) ||
+            (arguments.contains(key("height")) && !Mcp::integer(arguments, key("height"), 8, maxDimension, height)))
+            return reject("INVALID_ARGUMENT", key("Choose an exact valid source frame and bounded preview dimensions."));
+        if (inlinePreview && (arguments.contains(key("path")) || !McpPreviewImage::validSize(width, height)))
+            return reject("INVALID_ARGUMENT", key("Inline previews require at most 131072 pixels and have no output path."));
+        if (!inlinePreview && !newPng(arguments.value(key("path")), path))
+            return reject("INVALID_ARGUMENT", key("Choose a NEW local PNG path."));
         if (source->getProducerIntProperty(key("_wait_for_transcode")) != 0 || source->getProducerIntProperty(key("meta.media.variable_frame_rate")) != 0)
             return reject("TRANSCODE_REQUIRED", key("Convert variable-frame-rate/non-seekable sources before an exact detached frame preview."));
         const QPointer<KdenliveDoc> sourceDocument = pCore->currentDoc();
@@ -502,6 +517,27 @@ QJsonObject callTool(QObject *owner, const QString &name, const QJsonObject &arg
             !pCore->projectItemModel()->hasClip(binId) || pCore->projectItemModel()->getClipByBinID(binId) != source || sourceHash(source) != hash ||
             (!original->get_speed() && original->position() != originalPosition))
             return reject("SOURCE_CHANGED", key("Native project or source changed while the detached preview was decoded; no output was published."));
+        QJsonObject data{{key("binId"), binId},
+                         {key("sourceHash"), hash},
+                         {key("sourceHashKind"), key("native_state_and_file_metadata_sha256")},
+                         {key("frame"), frame},
+                         {key("nativeVerified"), true},
+                         {key("detached"), true},
+                         {key("width"), image.width()},
+                         {key("height"), image.height()}};
+        if (inlinePreview) {
+            const QJsonObject imageContent = McpPreviewImage::encode(image);
+            if (imageContent.isEmpty()) return reject("PREVIEW_FAILED", key("Could not encode a bounded inline PNG image."));
+            // Keep the structured/text fallback compact so the wire never
+            // spills the image out into a state receipt for a large project.
+            data.insert(key("ok"), true);
+            data.insert(key("expectedState"), expected);
+            auto result = Mcp::toolResult(data);
+            auto content = result.value(key("content")).toArray();
+            content.append(imageContent);
+            result.insert(key("content"), content);
+            return result;
+        }
         QFile output(path);
         if (!output.open(QIODevice::WriteOnly | QIODevice::NewOnly)) return reject("WRITE_FAILED", output.errorString());
         if (!image.save(&output, "PNG") || !output.flush()) {
@@ -511,15 +547,8 @@ QJsonObject callTool(QObject *owner, const QString &name, const QJsonObject &arg
             return reject("WRITE_FAILED", error);
         }
         output.close();
-        return finish({{key("path"), path},
-                       {key("binId"), binId},
-                       {key("sourceHash"), hash},
-                       {key("sourceHashKind"), key("native_state_and_file_metadata_sha256")},
-                       {key("frame"), frame},
-                       {key("nativeVerified"), true},
-                       {key("detached"), true},
-                       {key("width"), image.width()},
-                       {key("height"), image.height()}});
+        data.insert(key("path"), path);
+        return finish(data);
     }
     if (!service->attachMonitors()) return reject("GUI_REQUIRED", key("Source/project monitor controls require the running native editor window."));
     const QString monitorName = arguments.value(key("monitor")).toString(), operation = arguments.value(key("operation")).toString();

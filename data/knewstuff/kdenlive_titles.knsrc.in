@@ -45,5 +45,5 @@ Name[zh_CN]=Kdenlive 标题模板
 Name[zh_TW]=Kdenlive 標題範本
 ProvidersUrl=https://autoconfig.kde.org/ocs/providers.xml
 Categories=Kdenlive Title Templates
-TargetDir=kdenlive/titles
+TargetDir=@KDENLIVE_COMPONENT_NAME@/titles
 Uncompress=archive

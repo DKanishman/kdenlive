@@ -32,6 +32,7 @@ SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
 #include "jobs/stabilizetask.h"
 #include "jobs/transcodetask.h"
 #include "kddocksetup.h"
+#include "kdenliveappidentity.h"
 #include "kdenlivesettings.h"
 #include "keysequencehandler.h"
 #include "layouts/layoutmanagement.h"
@@ -1558,7 +1559,7 @@ void MainWindow::slotEditKeys()
     KShortcutsDialog *dialog = new KShortcutsDialog(KShortcutsEditor::AllActions, KShortcutsEditor::LetterShortcutsAllowed, this);
 
     KNSWidgets::Action *downloadKeybordSchemes =
-        new KNSWidgets::Action(i18n("Download New Keyboard Schemes…"), QStringLiteral(":data/kdenlive_keyboardschemes.knsrc"), this);
+        new KNSWidgets::Action(i18n("Download New Keyboard Schemes…"), KdenliveAppIdentity::knewStuffConfig(u"keyboardschemes"), this);
     connect(downloadKeybordSchemes, &KNSWidgets::Action::dialogFinished, this, [&, dialog](const QList<KNSCore::Entry> &changedEntries) {
         if (changedEntries.count() > 0) {
             for (auto &entry : changedEntries) {

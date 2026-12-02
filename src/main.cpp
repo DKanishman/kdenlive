@@ -13,6 +13,7 @@ SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
 #include "definitions.h"
 #include "dialogs/wizard.h"
 #include "kdenlive_debug.h"
+#include "kdenliveappidentity.h"
 #include "kdenlivesettings.h"
  // Required for MacOS definition of MLT_LC_NAME
 #include "lib/localeHandling.h"
@@ -134,7 +135,7 @@ static void resetConfig()
     }
 
     // Delete xml ui rc file
-    const QString configFile = QStandardPaths::locate(QStandardPaths::GenericDataLocation, QStringLiteral("kxmlgui5/kdenlive/kdenliveui.rc"));
+    const QString configFile = KdenliveAppIdentity::existingUiCustomization();
 
     if (configFile.isEmpty()) {
         return;
@@ -153,7 +154,7 @@ static void resetConfig()
         if (!shortcuts.isNull()) {
             qDebug() << "==== FOUND CUSTOM SHORTCUTS!!!";
             // Copy the original settings and append custom shortcuts
-            QFile f2(QStringLiteral(":/kxmlgui5/kdenlive/kdenliveui.rc"));
+            QFile f2(KdenliveAppIdentity::uiDefinitionResource());
             if (f2.exists() && f2.open(QIODevice::ReadOnly)) {
                 QDomDocument doc2;
                 doc2.setContent(&f2);
@@ -201,6 +202,10 @@ protected:
 int main(int argc, char *argv[])
 {
     int result = EXIT_SUCCESS;
+    if constexpr (KDENLIVE_WINDOWS_MCP_PREVIEW) {
+        QCoreApplication::setApplicationName(QStringLiteral(KDENLIVE_COMPONENT_NAME));
+        KConfig::setMainConfigName(QStringLiteral(KDENLIVE_COMPONENT_NAME "rc"));
+    }
 #ifdef USE_DRMINGW
     ExcHndlInit();
 #endif
@@ -277,7 +282,7 @@ int main(int argc, char *argv[])
     default:
         break;
     }
-    if (!packageName.isEmpty()) {
+    if (!KDENLIVE_WINDOWS_MCP_PREVIEW && !packageName.isEmpty()) {
         KConfig::setMainConfigName(QStringLiteral("kdenlive-%1rc").arg(packageName));
     }
 
@@ -287,7 +292,8 @@ int main(int argc, char *argv[])
     QString otherText = i18n("Please report bugs to <a href=\"%1\">%2</a>", QStringLiteral("https://bugs.kde.org/enter_bug.cgi?product=kdenlive"),
                              QStringLiteral("https://bugs.kde.org/"));
 
-    KAboutData aboutData(QByteArray("kdenlive"), i18n("Kdenlive"), KDENLIVE_VERSION, i18n("An open source video editor."), KAboutLicense::GPL_V3,
+    const auto displayName = KDENLIVE_WINDOWS_MCP_PREVIEW ? i18n("Kdenlive MCP Preview") : i18n("Kdenlive");
+    KAboutData aboutData(QStringLiteral(KDENLIVE_COMPONENT_NAME), displayName, KDENLIVE_VERSION, i18n("An open source video editor."), KAboutLicense::GPL_V3,
                          i18n("Copyright © 2007–2025 Kdenlive authors"), otherText, QStringLiteral("https://kdenlive.org"));
     // main developers (alphabetical)
     aboutData.addAuthor(i18n("Jean-Baptiste Mardelle"), i18n("Core team member, main developer and maintainer, MLT, and KDE SC 4 / KF5 port"), QStringLiteral("jb@kdenlive.org"));
@@ -321,7 +327,7 @@ int main(int argc, char *argv[])
     aboutData.addComponent(i18n("FFmpeg"), i18n("A complete, cross-platform solution to record, convert and stream audio and video."),
                            QString::fromLocal8Bit(av_version_info()), QStringLiteral("https://ffmpeg.org"));
 
-    aboutData.setDesktopFileName(QStringLiteral("org.kde.kdenlive"));
+    aboutData.setDesktopFileName(KDENLIVE_WINDOWS_MCP_PREVIEW ? QStringLiteral("io.github.dkanishman.KdenliveMcp") : QStringLiteral("org.kde.kdenlive"));
 
     // Set application data
     KAboutData::setApplicationData(aboutData);
@@ -348,6 +354,14 @@ int main(int argc, char *argv[])
     QCommandLineOption mcpSocketOption(QStringLiteral("mcp-socket"), i18n("Enable the experimental same-user MCP endpoint with an explicit socket name."),
                                        QStringLiteral("name"));
     parser.addOption(mcpSocketOption);
+    QCommandLineOption mcpAccessOption(QStringLiteral("mcp-access"),
+                                      i18n("Set MCP access to read-only, edit (typed operations), or interactive (includes editor UI control)."),
+                                      QStringLiteral("mode"));
+    parser.addOption(mcpAccessOption);
+    QCommandLineOption mcpFileRootOption(QStringLiteral("mcp-file-root"),
+                                        i18n("Grant typed MCP file operations access to a local directory. Repeat the option for additional directories."),
+                                        QStringLiteral("directory"));
+    parser.addOption(mcpFileRootOption);
 
     // render options
     QCommandLineOption renderOption(QStringLiteral("render"), i18n("Directly render the project and exit."));
@@ -379,6 +393,26 @@ int main(int argc, char *argv[])
     // Parse command line
     parser.process(app);
     aboutData.processCommandLine(&parser);
+    auto mcpAccess = McpAccess::Mode::Interactive;
+    if (parser.isSet(mcpAccessOption)) {
+        const auto mode = parser.value(mcpAccessOption).toLatin1();
+        const auto selected = McpAccess::parseMode({mode.constData(), std::size_t(mode.size())});
+        if (!parser.isSet(mcpSocketOption) || !selected) {
+            qCritical() << "--mcp-access requires --mcp-socket and a mode of read-only, edit, or interactive.";
+            return EXIT_FAILURE;
+        }
+        mcpAccess = *selected;
+    }
+    if (parser.isSet(mcpFileRootOption) && mcpAccess != McpAccess::Mode::Edit) {
+        qCritical() << "--mcp-file-root requires --mcp-access edit.";
+        return EXIT_FAILURE;
+    }
+    QString mcpGrantError;
+    auto mcpFileGrants = McpFileGrants::fromDirectories(parser.values(mcpFileRootOption), &mcpGrantError);
+    if (!mcpFileGrants) {
+        qCritical().noquote() << mcpGrantError;
+        return EXIT_FAILURE;
+    }
     if (parser.isSet(mcpSocketOption)) QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
 
     if (parser.isSet(mcpSocketOption) && (parser.isSet(renderOption) || parser.isSet(verifyOption) || parser.isSet(saveDebugOption))) {
@@ -610,7 +644,7 @@ int main(int argc, char *argv[])
         pCore->initGUI(parser.value(mltPathOption), app.url, clipsToLoad);
         std::unique_ptr<KdenliveMcpServer> mcpServer;
         if (parser.isSet(mcpSocketOption)) {
-            mcpServer = std::make_unique<KdenliveMcpServer>();
+            mcpServer = std::make_unique<KdenliveMcpServer>(nullptr, mcpAccess, std::move(*mcpFileGrants));
             QString error;
             if (!mcpServer->start(parser.value(mcpSocketOption), &error)) {
                 qCritical() << "Cannot start MCP endpoint:" << error;

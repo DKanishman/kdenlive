@@ -6,7 +6,6 @@ add_subdirectory(generators)
 add_subdirectory(layouts)
 add_subdirectory(transitions)
 add_subdirectory(icons)
-add_subdirectory(knewstuff)
 add_subdirectory(lumas)
 add_subdirectory(scripts)
 add_subdirectory(man)
@@ -27,7 +26,7 @@ install(FILES
 
   DESTINATION ${KDE_INSTALL_DATADIR}${DATA_INSTALL_PREFIX})
 
-install(FILES kdenlive.notifyrc DESTINATION ${KDE_INSTALL_KNOTIFYRCDIR})
+install(FILES kdenlive.notifyrc DESTINATION ${KDE_INSTALL_KNOTIFYRCDIR} RENAME "${KDENLIVE_COMPONENT_NAME}.notifyrc")
 
 install(FILES profiles.xml DESTINATION ${KDE_INSTALL_DATADIR}${DATA_INSTALL_PREFIX}/export)
 install(FILES org.kde.kdenlive.appdata.xml DESTINATION ${KDE_INSTALL_METAINFODIR})

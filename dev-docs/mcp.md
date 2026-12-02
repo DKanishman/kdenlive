@@ -13,6 +13,12 @@ acquire these tools from a source checkout. This expansion is under validation.
 
 ## Start and connect
 
+The installed `kdenlive-mcp-launch.py` locates the editor, relay and bundled Python relative to the installation. Its `doctor` command checks the layout, and `config --client codex`, `config --client antigravity` or `config --client generic` prints a stdio entry without editing client settings. See [Windows bundle preparation](packaging.md#portable-windows-mcp-bundle) for the packaged layout.
+
+The managed launcher defaults to `read-only` and attaches to a compatible editor. Include `--start-editor` in the generated configuration only to allow cold startup. `--access edit` enables typed edits, and repeated `--file-root` options approve local directories for directly selected files. `--access interactive` explicitly enables native GUI actuation. An editor opened with different permissions or roots is a different managed endpoint. The launcher checks the OS server process and the native endpoint identity on the connection that carries client requests.
+
+The typed edit file policy checks directly supplied paths against the configured canonical roots. It covers implicit save destinations and addresses paths inside native title image and effect parameters. Existing document media references and editor-managed files remain part of the trusted project state. This policy is enforced inside the native dispatcher and is independent of host-side approvals.
+
 For the Linux/Fedora build helper, matching runtime, connection configuration
 and current platform blockers, see [Native MCP on Linux](mcp-linux.md).
 
@@ -50,8 +56,8 @@ A socket name is an address rather than a secret.
 
 ## Contract and state
 
-The service implements `initialize`, `ping`, `tools/list` and `tools/call`, with
-protocol revisions `2025-06-18` and `2025-11-25`. Messages are one UTF-8 JSON-RPC
+The private editor service implements `initialize`, `ping`, `tools/list` and `tools/call`, with
+protocol revisions `2025-06-18` and `2025-11-25`. The public stdio relay also handles `2026-07-28` discovery and request metadata, and translates modern tool requests to the same native session. Messages use one UTF-8 JSON-RPC
 object per line, bounded to 1 MiB each way. Batches are unsupported. String request
 IDs have at most 128 UTF-16 code units; notifications never execute edits.
 
@@ -99,6 +105,7 @@ build/test evidence or the connected executable's `tools/list`.
 | Identity/state | `get_info`, `get_state`, `get_state_page`, `get_capabilities` | Session/process identity, complete semantic state tokens, bounded native section pages, tracks, clips, sources, history and guarded context. |
 | Result delivery | `get_result_page`, `release_result_receipt` | Immutable oversized native results, lossless bounded pages and explicit release before the next edit. |
 | Projects | `list_profiles`, `new_project`, `open_project`, `save_document`, `set_project_profile`, `project_job_status`, `save_project` | Queued native lifecycle/profile conversion; separate new-copy save. Dirty documents are never silently discarded. |
+| Project metadata | `get_project_metadata`, `edit_project_metadata` | Ordered native project metadata and explicit set/remove operations with a fresh state token. Successful edits are saved through the project's normal save path and share one native undo command. |
 | Custom profiles | `get_profile_template`, `get_custom_profiles`, `save_custom_profile`, `delete_custom_profile` | Native user profiles, exact rational fields, atomic save and file-hash guarded replacement/deletion; built-in/current/default profiles are protected. |
 | Sources | `import_media`, `insert_media_clip`, `add_color_clip` | Local images/GIF/audio/video; exact single visual/audio stream source-range insertion; finite generated colors. |
 | Source streams | `list_media_streams`, `configure_source_streams`, `configure_source_audio`, `insert_media_streams` | Actual native stream IDs, per-stream gain/normalization/channel settings and grouped video/multiple-audio insertion. |
@@ -121,7 +128,7 @@ build/test evidence or the connected executable's `tools/list`.
 | Subtitles | `get_subtitles`, `edit_subtitle`, `subtitle_file`, `subtitle_language` | Events/styles/layers, file import/export and native undoable language tracks. See persistence requirements below. |
 | Convenience effects | `set_clip_transform`, `set_clip_audio` | Bounded native bitmap transform or gain/fades with readback/history. |
 | Monitoring | `control_playback`, `extract_preview` | Project-monitor seek/play/pause/zone and exact detached-snapshot PNG extraction. Seek acceptance is not display completion. |
-| Source monitor | `get_monitors`, `control_monitor`, `monitor_job_status`, `preview_source_frame` | Explicit monitor context, asynchronous exact-frame display provenance, source zones, stepping/looping and detached source previews. |
+| Source monitor | `get_monitors`, `control_monitor`, `monitor_job_status`, `preview_source_frame`, `get_source_preview` | Explicit monitor context, asynchronous exact-frame display provenance, source zones, stepping/looping and detached source previews. The inline preview returns a bounded PNG in MCP image content and compact source provenance without a file write. |
 | Speech/text | `speech_capabilities`, `start_speech_job`, `speech_job_status`, `cancel_speech_job`, `get_speech_transcript`, `edit_speech_transcript` | Offline local prerequisites, word timestamps and native transcript metadata edits. Recognition requires matching scripts, Python packages and installed models. |
 | Media jobs | `media_job_status`, `cancel_media_job`, `set_media_proxy`, `relink_media` | Jobs/nonblocking cancel, proxy request/readback and relinking. |
 | Rendering | `list_render_presets`, `start_render`, `render_status`, `cancel_render` | Native avformat presets, image sequences/guide sections/audio stems, range/quality/bitrate/two-pass/proxy/subtitle options, session dependency queue, progress/cancel and non-replacing publication. |

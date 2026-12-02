@@ -45,5 +45,5 @@ Name[zh_CN]=Kdenlive 键盘配置方案
 Name[zh_TW]=Kdenlive 鍵盤機制
 ProvidersUrl=https://autoconfig.kde.org/ocs/providers.xml
 Categories=Kdenlive Keyboard Schemes
-TargetDir=kdenlive/shortcuts
+TargetDir=@KDENLIVE_COMPONENT_NAME@/shortcuts
 Uncompress=archive

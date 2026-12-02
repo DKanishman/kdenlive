@@ -20,6 +20,10 @@ include(GenerateExportHeader)
 
 # Register CMake options
 option(RELEASE_BUILD "Remove Git revision from program version" ON) # To be switched on when releasing.
+option(KDENLIVE_WINDOWS_MCP_PREVIEW "Use a separate application identity for the Windows MCP preview" OFF)
+if(KDENLIVE_WINDOWS_MCP_PREVIEW AND NOT WIN32)
+    message(FATAL_ERROR "KDENLIVE_WINDOWS_MCP_PREVIEW is only supported on Windows")
+endif()
 option(BUILD_TESTING "Build tests" ON)
 option(CRASH_AUTO_TEST "Auto-generate testcases upon some crashes (uses RTTR library, needed for fuzzing)" OFF)
 option(BUILD_FUZZING "Build fuzzing target" OFF)
@@ -180,11 +184,15 @@ else()
     set(MLT_PREFIX ${MLT_ROOT_DIR})
 endif()
 
-# macOS
+set(KDENLIVE_COMPONENT_NAME "kdenlive")
+if(KDENLIVE_WINDOWS_MCP_PREVIEW)
+    set(KDENLIVE_COMPONENT_NAME "kdenlive-mcp-preview")
+endif()
+
 if(APPLE)
     set(DATA_INSTALL_PREFIX "")
 else()
-    set(DATA_INSTALL_PREFIX "/kdenlive")
+    set(DATA_INSTALL_PREFIX "/${KDENLIVE_COMPONENT_NAME}")
 endif()
 
 # Get current version.
@@ -225,6 +233,7 @@ configure_file(config-kdenlive.h.cmake config-kdenlive.h @ONLY)
 set(CMAKE_POSITION_INDEPENDENT_CODE TRUE)
 
 # Sources
+add_subdirectory(data/knewstuff)
 add_subdirectory(src)
 add_subdirectory(renderer)
 add_subdirectory(thumbnailer)
