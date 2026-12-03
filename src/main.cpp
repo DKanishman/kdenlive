@@ -6,7 +6,7 @@ SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
 */
 
 #include "core.h"
-#include "mcp/mcpserver.h"
+#include "mcp/mcpcontroldialog.h"
 #ifdef CRASH_AUTO_TEST
 #include "logger.hpp"
 #endif
@@ -332,7 +332,7 @@ int main(int argc, char *argv[])
     // Set application data
     KAboutData::setApplicationData(aboutData);
 #ifndef Q_OS_MACOS // skip this on macOS to have proper mime-type icon visible
-    app.setWindowIcon(QIcon(QStringLiteral(":/pics/kdenlive.png")));
+    app.setWindowIcon(QIcon(KDENLIVE_WINDOWS_MCP_PREVIEW ? QStringLiteral(":/pics/kdenlive-mcp.png") : QStringLiteral(":/pics/kdenlive.png")));
 #endif
 
     app.setAttribute(Qt::AA_DontCreateNativeWidgetSiblings, true);
@@ -642,18 +642,8 @@ int main(int argc, char *argv[])
         result = EXIT_CLEAN_RESTART;
     } else {
         pCore->initGUI(parser.value(mltPathOption), app.url, clipsToLoad);
-        std::unique_ptr<KdenliveMcpServer> mcpServer;
-        if (parser.isSet(mcpSocketOption)) {
-            mcpServer = std::make_unique<KdenliveMcpServer>(nullptr, mcpAccess, std::move(*mcpFileGrants));
-            QString error;
-            if (!mcpServer->start(parser.value(mcpSocketOption), &error)) {
-                qCritical() << "Cannot start MCP endpoint:" << error;
-                mcpServer.reset();
-                Core::clean();
-                return EXIT_FAILURE;
-            }
-        }
-        result = app.exec();
+        const auto socket = parser.isSet(mcpSocketOption) ? std::optional(parser.value(mcpSocketOption)) : std::nullopt;
+        result = runMcpEditor(app, *pCore->window(), socket, mcpAccess, *mcpFileGrants);
     }
     Core::clean();
     if (result == EXIT_RESTART || result == EXIT_CLEAN_RESTART) {

@@ -256,7 +256,15 @@ set(ICON_FILES
   ${ICONS_FOLDER}/512-apps-kdenlive.png
   ${ICONS_FOLDER}/1024-apps-kdenlive.png
 )
-ecm_add_app_icon(kdenlive ICONS ${ICON_FILES})
+if(KDENLIVE_WINDOWS_MCP_PREVIEW)
+    set(mcp_icon_rc "${CMAKE_CURRENT_BINARY_DIR}/kdenlive-mcp-icon.rc")
+    set(mcp_icon "${ICONS_FOLDER}/kdenlive-mcp.ico")
+    file(CONFIGURE OUTPUT "${mcp_icon_rc}" CONTENT "IDI_ICON1 ICON DISCARDABLE \"@mcp_icon@\"\n")
+    set_source_files_properties("${mcp_icon_rc}" PROPERTIES OBJECT_DEPENDS "${mcp_icon}")
+    list(APPEND kdenlive "${mcp_icon_rc}")
+else()
+    ecm_add_app_icon(kdenlive ICONS ${ICON_FILES})
+endif()
 
 if(MINGW AND kdenlive)
     # windres launches its own preprocessor. The application's inherited Qt and
@@ -268,13 +276,16 @@ if(MINGW AND kdenlive)
 endif()
 
 ## Kdenlive Executable
-qt_add_executable(kdenlive MACOSX_BUNDLE main.cpp ${kdenlive_extra_SRCS} ${kdenlive})
+qt_add_executable(kdenlive MACOSX_BUNDLE main.cpp mcp/mcpcontroldialog.cpp ${kdenlive_extra_SRCS} ${kdenlive})
 qt_add_resources(kdenlive knewstuff_configs
     PREFIX "/data"
     BASE "${KDENLIVE_KNS_CONFIG_DIR}"
     FILES ${KDENLIVE_KNS_CONFIG_FILES}
 )
 if(KDENLIVE_WINDOWS_MCP_PREVIEW)
+    set(mcp_logo "${ICONS_FOLDER}/512-apps-kdenlive-mcp.png")
+    set_source_files_properties("${mcp_logo}" PROPERTIES QT_RESOURCE_ALIAS "kdenlive-mcp.png")
+    qt_add_resources(kdenlive mcp_preview_icon PREFIX "/pics" FILES "${mcp_logo}")
     set(ui_definition "${CMAKE_CURRENT_SOURCE_DIR}/kdenliveui.rc")
     set_source_files_properties("${ui_definition}" PROPERTIES QT_RESOURCE_ALIAS "${KDENLIVE_COMPONENT_NAME}ui.rc")
     qt_add_resources(kdenlive mcp_preview_ui

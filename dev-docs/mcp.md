@@ -13,6 +13,10 @@ acquire these tools from a source checkout. This expansion is under validation.
 
 ## Start and connect
 
+On Windows and Linux, open **Settings → MCP Control…** in the editor. The window shows whether the same-user listener is running and whether a client is connected. Use **Force Enable** or **Force Disable** to start the listener or disconnect the client and stop listening for this session. A command already executing can finish. Use **Start MCP with Kdenlive** to opt in to startup on future regular launches.
+
+The window defaults to **Read-only** and shows the local socket name to use with the explicit connector below. The default name is unique to the editor process. Change it while disabled if your client uses a fixed name. An explicit command-line launch sets the session's socket, access and allowed folders. For example, use `--mcp-access edit --mcp-file-root <directory>` with `--mcp-socket` to grant typed file operations access to a directory.
+
 The installed `kdenlive-mcp-launch.py` locates the editor, relay and bundled Python relative to the installation. Its `doctor` command checks the layout, and `config --client codex`, `config --client antigravity` or `config --client generic` prints a stdio entry without editing client settings. See [Windows bundle preparation](packaging.md#portable-windows-mcp-bundle) for the packaged layout.
 
 The managed launcher defaults to `read-only` and attaches to a compatible editor. Include `--start-editor` in the generated configuration only to allow cold startup. `--access edit` enables typed edits, and repeated `--file-root` options approve local directories for directly selected files. `--access interactive` explicitly enables native GUI actuation. An editor opened with different permissions or roots is a different managed endpoint. The launcher checks the OS server process and the native endpoint identity on the connection that carries client requests.
@@ -37,10 +41,10 @@ with an explicit unique endpoint:
 & 'C:/path/to/bin/kdenlive.exe' --no-welcome --mcp-socket kdenlive-mcp-local
 ```
 
-MCP is disabled without `--mcp-socket`. Names have 8-100 ASCII letters, digits,
-dots, underscores or hyphens and start with a letter or digit. An existing
-instance's endpoint is never removed to obtain its name. MCP-enabled launches
-use Qt file dialogs so native UI tools can inspect them.
+MCP is disabled by default on a regular launch. Socket names have 8-100 ASCII
+letters, digits, dots, underscores or hyphens and start with a letter or digit.
+Choose a unique name for each concurrently running instance. The editor uses
+Qt file dialogs while MCP is enabled so native UI tools can inspect them.
 
 Configure a stdio MCP client to run an explicit Python 3.10+ interpreter and the
 standard-library connector:

@@ -726,6 +726,7 @@ QJsonObject KdenliveMcpServer::callLifecycleTool(const QString &name, const QJso
         const QPointer<KdenliveDoc> original(document);
         const QString originalToken = state.value(key("expectedState")).toString();
         QTimer::singleShot(0, this, [this, id, name, profile, path, video, audio, original, originalToken, overwrite, initialProfileSwitch] {
+            if (m_stopping) return;
             auto &record = m_lifecycleJobs[id];
             record.insert(key("status"), key("running"));
             const auto current = snapshot();

@@ -6,6 +6,7 @@
 #include "core.h"
 #include "doc/kdenlivedoc.h"
 #include "mcphelpers.h"
+#include "mcplocalcontrols.h"
 #include <QAbstractItemModel>
 #include <QAbstractItemView>
 #include <QAction>
@@ -591,7 +592,7 @@ QJsonObject Bridge::snapshot(const QJsonObject &nativeState, bool interactionOnl
                                                                                                  const QVector<QPointer<QMenu>> &ancestors) {
         // Shared submenus must accumulate every root-to-leaf path. A global
         // visited set loses ancestors when a submenu is enumerated first.
-        if (!menu || ancestors.contains(menu)) return;
+        if (!menu || ancestors.contains(menu) || McpLocalControls::contains(menu)) return;
         if (depth > 32 || ++menuSteps > MaxObjects) {
             truncated = true;
             return;
@@ -602,6 +603,7 @@ QJsonObject Bridge::snapshot(const QJsonObject &nativeState, bool interactionOnl
         QVector<QPointer<QMenu>> lineage{menu};
         lineage += ancestors;
         for (auto *action : menu->actions()) {
+            if (McpLocalControls::contains(action)) continue;
             if (++menuSteps > MaxObjects) {
                 truncated = true;
                 break;
@@ -620,6 +622,7 @@ QJsonObject Bridge::snapshot(const QJsonObject &nativeState, bool interactionOnl
             const auto id = identify(bar, bar);
             if (!id.isEmpty()) controls[id].listed = true;
             for (auto *action : bar->actions()) {
+                if (McpLocalControls::contains(action)) continue;
                 if (action->menu()) addMenu(action->menu(), bar, 0, {});
                 const auto aid = identify(action, bar);
                 if (!aid.isEmpty()) {
@@ -634,6 +637,7 @@ QJsonObject Bridge::snapshot(const QJsonObject &nativeState, bool interactionOnl
     for (auto *widget : QApplication::allWidgets()) {
         if (auto *menu = qobject_cast<QMenu *>(widget); menu && menu->isVisible()) addMenu(menu, menu->parentWidget(), 0, {});
         if (auto *view = qobject_cast<QAbstractItemView *>(widget); view && view->isVisible() && view->contextMenuPolicy() == Qt::CustomContextMenu) {
+            if (McpLocalControls::contains(view)) continue;
             const auto id = identify(view, view);
             if (!id.isEmpty()) controls[id].listed = true;
         }
@@ -667,7 +671,7 @@ QJsonObject Bridge::snapshot(const QJsonObject &nativeState, bool interactionOnl
         result.insert(k("needsUserInput"), !modalPopups.isEmpty());
     } else {
         auto *focus = QApplication::focusWidget();
-        result.insert(k("widgetFocus"), focus ? identify(focus, focus) : QString());
+        result.insert(k("widgetFocus"), focus && !McpLocalControls::contains(focus) ? identify(focus, focus) : QString());
     }
     auto *window = qobject_cast<QQuickWindow *>(QApplication::focusWindow());
     result.insert(k("quickFocus"), window && window->activeFocusItem() ? identify(window->activeFocusItem()) : QString());
@@ -991,7 +995,9 @@ QJsonObject Bridge::call(const QString &name, const QJsonObject &arguments, cons
             update(k("failed"), k("The native context reader is unavailable."));
             return;
         }
-        auto ui = snapshot(stateReader());
+        const auto nativeState = stateReader();
+        if (nativeState.isEmpty()) return;
+        auto ui = snapshot(nativeState);
         if (ui.value(k("truncated")).toBool() || ui.value(k("quickToken")).toString() != expected) {
             update(k("failed"), k("The native UI/document context changed before execution."));
             return;

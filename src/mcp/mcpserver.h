@@ -37,6 +37,10 @@ public:
     explicit KdenliveMcpServer(QObject *parent = nullptr, McpAccess::Mode accessMode = McpAccess::Mode::Interactive, McpFileGrants fileGrants = {});
     ~KdenliveMcpServer() override;
     bool start(const QString &socketName, QString *error = nullptr);
+    /** Close this session's listener and disconnect its client immediately. */
+    void stop();
+    bool isListening() const;
+    bool hasClient() const;
     /** Exact transport dispatcher; an empty result means no notification reply. */
     QJsonObject handleRequest(const QJsonObject &request);
 
@@ -106,4 +110,5 @@ private:
     bool m_initialized{false};
     bool m_reading{false};
     bool m_dispatching{false};
+    bool m_stopping{false};
 };

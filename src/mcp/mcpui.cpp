@@ -9,6 +9,7 @@
 #include "mcpmonitor.h"
 #include "mcpquick.h"
 #include "mcpserver.h"
+#include "mcplocalcontrols.h"
 #include "widgets/dragvalue.h"
 #include <KActionCollection>
 #include <QAbstractButton>
@@ -198,7 +199,7 @@ QJsonObject KdenliveMcpServer::uiSnapshot()
     QJsonArray controls;
     auto widgets = QApplication::allWidgets();
     for (QWidget *widget : widgets) {
-        if (!widget->isVisible() || controls.size() >= 2048) continue;
+        if (!widget->isVisible() || controls.size() >= 2048 || McpLocalControls::contains(widget)) continue;
         if (!qobject_cast<QAbstractButton *>(widget) && !qobject_cast<QLineEdit *>(widget) && !qobject_cast<QTextEdit *>(widget) &&
             !qobject_cast<QPlainTextEdit *>(widget) && !qobject_cast<QSpinBox *>(widget) && !qobject_cast<QDoubleSpinBox *>(widget) &&
             !qobject_cast<QComboBox *>(widget) && !qobject_cast<QAbstractSlider *>(widget) && !qobject_cast<QAbstractItemView *>(widget) &&
@@ -321,8 +322,10 @@ QJsonObject KdenliveMcpServer::uiSnapshot()
     result.insert(QStringLiteral("nativeStateToken"), native.value(QStringLiteral("expectedState")));
     result.insert(QStringLiteral("nativeReady"), native.value(QStringLiteral("ready")));
     result.insert(QStringLiteral("nativeDocumentId"), pCore && pCore->currentDoc() ? pCore->currentDoc()->uuid().toString() : QString());
-    result.insert(QStringLiteral("focusId"), QApplication::focusWidget() ? idFor(QApplication::focusWidget()) : QString());
-    result.insert(QStringLiteral("activeWindowId"), QApplication::activeWindow() ? idFor(QApplication::activeWindow()) : QString());
+    auto *focus = QApplication::focusWidget();
+    auto *activeWindow = QApplication::activeWindow();
+    result.insert(QStringLiteral("focusId"), focus && !McpLocalControls::contains(focus) ? idFor(focus) : QString());
+    result.insert(QStringLiteral("activeWindowId"), activeWindow && !McpLocalControls::contains(activeWindow) ? idFor(activeWindow) : QString());
     result.insert(QStringLiteral("monitorFingerprint"), McpMonitor::interactionFingerprint(this));
     result.insert(QStringLiteral("quickFingerprint"), McpQuick::interactionFingerprint(this));
     result.insert(QStringLiteral("uiToken"), uiDigest(result));
@@ -447,7 +450,7 @@ QJsonObject KdenliveMcpServer::callUiTool(const QString &name, const QJsonObject
         if (!action || !action->isEnabled()) return failure(QStringLiteral("INVALID_ACTION"), QStringLiteral("Choose an enabled discovered action."), state);
     } else {
         control = m_uiControls.value(args.value(QStringLiteral("controlId")).toString());
-        if (!control || !control->isVisible() || !control->isEnabled())
+        if (!control || McpLocalControls::contains(control) || !control->isVisible() || !control->isEnabled())
             return failure(QStringLiteral("INVALID_CONTROL"), QStringLiteral("Choose a visible enabled discovered control."), state);
         if (auto *modal = QApplication::activeModalWidget())
             if (control->window() != modal && control != modal)
@@ -521,6 +524,7 @@ QJsonObject KdenliveMcpServer::callUiTool(const QString &name, const QJsonObject
     m_uiJobs.insert(jobId,
                     QJsonObject{{QStringLiteral("jobId"), jobId}, {QStringLiteral("status"), QStringLiteral("pending")}, {QStringLiteral("operation"), name}});
     QTimer::singleShot(0, this, [this, jobId, name, args, action, control, expected] {
+        if (m_stopping) return;
         auto update = [this, jobId](const QString &status, const QString &error = QString()) {
             auto j = m_uiJobs.value(jobId);
             j.insert(QStringLiteral("status"), status);

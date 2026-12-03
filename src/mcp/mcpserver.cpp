@@ -430,10 +430,9 @@ KdenliveMcpServer::KdenliveMcpServer(QObject *parent, McpAccess::Mode accessMode
 }
 KdenliveMcpServer::~KdenliveMcpServer()
 {
+    stop();
     lifecycleCleanup();
     disconnect(m_undoConnection);
-    if (m_client) m_client->abort();
-    m_server.close();
 }
 bool KdenliveMcpServer::start(const QString &socketName, QString *error)
 {
@@ -444,6 +443,7 @@ bool KdenliveMcpServer::start(const QString &socketName, QString *error)
     if (!qApp || QThread::currentThread() != qApp->thread()) reason = QStringLiteral("Start must run on the GUI thread.");
     if (!QRegularExpression(QStringLiteral("^[A-Za-z0-9][A-Za-z0-9_.-]{7,99}$")).match(socketName).hasMatch())
         reason = QStringLiteral("Use an explicit unique socket name, 8-100 letters, digits, dots, underscores or hyphens.");
+    if (m_stopping) reason = QStringLiteral("This MCP session has ended.");
     if (reason.isEmpty()) {
         const auto name = socketName.toLatin1();
         const auto managedMode = McpAccess::managedEndpointMode({name.constData(), std::size_t(name.size())});
@@ -454,10 +454,24 @@ bool KdenliveMcpServer::start(const QString &socketName, QString *error)
     if (error) *error = reason;
     return reason.isEmpty();
 }
+void KdenliveMcpServer::stop()
+{
+    m_stopping = true;
+    m_server.close();
+    if (m_client) m_client->abort();
+}
+bool KdenliveMcpServer::isListening() const
+{
+    return m_server.isListening();
+}
+bool KdenliveMcpServer::hasClient() const
+{
+    return m_client && m_client->state() == QLocalSocket::ConnectedState;
+}
 void KdenliveMcpServer::acceptClient()
 {
     while (auto *socket = m_server.nextPendingConnection()) {
-        if (m_client) {
+        if (m_stopping || m_client) {
             socket->abort();
             socket->deleteLater();
             continue;
@@ -480,7 +494,7 @@ void KdenliveMcpServer::acceptClient()
 }
 void KdenliveMcpServer::readClient()
 {
-    if (!m_client || m_reading) return;
+    if (m_stopping || !m_client || m_reading) return;
     QScopedValueRollback<bool> reading(m_reading, true);
     m_input += m_client->readAll();
     if (m_input.size() > MaxRequestBytes + 1) {
@@ -751,6 +765,7 @@ QJsonObject KdenliveMcpServer::callTool(const QString &name, QJsonObject argumen
         if (entry.toObject().value(QStringLiteral("name")).toString() != name) continue;
         state.insert(QStringLiteral("_widgetUiToken"), uiSnapshot().value(QStringLiteral("uiToken")));
         return McpQuick::callTool(this, name, arguments, state, [this] {
+            if (m_stopping) return QJsonObject();
             auto fresh = snapshot();
             fresh.insert(QStringLiteral("_widgetUiToken"), uiSnapshot().value(QStringLiteral("uiToken")));
             return fresh;
